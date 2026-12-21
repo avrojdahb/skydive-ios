@@ -89,13 +89,7 @@ struct GlidePanel: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(
-                    !model.canArmControlDemo || (
-                        vision
-                            ? (!hasKeyAvailable || command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            : (GlideCommand.local(command) == nil && LabelAgent.label(command) == nil)
-                    )
-                )
+                .disabled(isStartDisabled)
                 if !model.canArmControlDemo {
                     Text("Return to phone setup to connect.").foregroundStyle(.secondary)
                 }
@@ -105,28 +99,50 @@ struct GlidePanel: View {
         .padding()
         .background(.indigo.opacity(0.07), in: RoundedRectangle(cornerRadius: 22))
         .confirmationDialog(
-            vision ? "Send screenshots to DeepSeek and allow up to \(maxActions) actions?" : "Allow one action in the next app?",
+            confirmationTitle,
             isPresented: $confirm,
             titleVisibility: .visible
         ) {
             Button("Start and switch apps") {
-                if vision {
-                    let trimmedOverride = overrideKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let keyProvider: @Sendable () -> String? = !trimmedOverride.isEmpty
-                        ? { trimmedOverride }
-                        : { DeepSeekKeychainVault().readAPIKey() }
-                    model.armGlide(
-                        goal: command,
-                        apiKeyProvider: keyProvider,
-                        maximumActions: maxActions,
-                        maxDuration: Double(account?.maxTaskDurationSeconds ?? 90),
-                        effort: effort
-                    )
-                    overrideKey = ""
-                } else {
-                    model.armGlide(goal: command, key: nil)
-                }
+                startSelectedTask()
             }
+        }
+    }
+
+    private var confirmationTitle: String {
+        vision
+            ? "Send screenshots to DeepSeek and allow up to \(maxActions) actions?"
+            : "Allow one action in the next app?"
+    }
+
+    private var isStartDisabled: Bool {
+        guard model.canArmControlDemo else { return true }
+        if vision {
+            return !hasKeyAvailable || command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } else {
+            return GlideCommand.local(command) == nil && LabelAgent.label(command) == nil
+        }
+    }
+
+    private func startSelectedTask() {
+        if vision {
+            let trimmedOverride = overrideKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let keyProvider: @Sendable () -> String?
+            if !trimmedOverride.isEmpty {
+                keyProvider = { trimmedOverride }
+            } else {
+                keyProvider = { DeepSeekKeychainVault().readAPIKey() }
+            }
+            model.armGlide(
+                goal: command,
+                apiKeyProvider: keyProvider,
+                maximumActions: maxActions,
+                maxDuration: Double(account?.maxTaskDurationSeconds ?? 90),
+                effort: effort
+            )
+            overrideKey = ""
+        } else {
+            model.armGlide(goal: command, key: nil)
         }
     }
 }
