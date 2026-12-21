@@ -121,7 +121,8 @@ import UserNotifications
         feedback = NavigationFeedback()
 
         let renderWidth = ScreenshotEncoder.targetMaxWidth
-        let renderHeight = max(2, 2 * Int((Double(renderWidth) * originalSize.height / originalSize.width / 2.0).rounded()))
+        let safeWidth = max(1.0, originalSize.width)
+        let renderHeight = max(2, 2 * Int((Double(renderWidth) * originalSize.height / safeWidth / 2.0).rounded()))
         renderer = SkydiveRenderer(width: renderWidth, height: renderHeight)
 
         let client = account.makeAPIClient()
@@ -1241,8 +1242,9 @@ import UserNotifications
         if let account = accountRef {
             diagnostics.recordDeepSeekUsage(
                 updated,
+                model: account.activeModelID,
                 effort: account.reasoningEffort,
-                voiceProvider: account.voiceProviderMode
+                voiceProvider: account.effectiveVoiceProviderMode
             )
         }
     }

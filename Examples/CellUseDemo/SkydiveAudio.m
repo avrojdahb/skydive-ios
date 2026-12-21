@@ -20,11 +20,11 @@ enum {
 @implementation SkydiveAudio {
     AudioUnit _unit;
     dispatch_queue_t _deliveryQueue;
+    dispatch_source_t _drainSource;
     SkydivePCMInputHandler _inputHandler;
 
     atomic_bool _running;
     atomic_bool _signal;
-    atomic_bool _drainScheduled;
     atomic_ulong _received;
     atomic_ulong _sent;
     atomic_int _status;
@@ -59,11 +59,22 @@ enum {
         free(_playbackRing);
         return nil;
     }
+    _drainSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_OR, 0, 0, _deliveryQueue);
+    __weak SkydiveAudio *weakSelf = self;
+    dispatch_source_set_event_handler(_drainSource, ^{
+        SkydiveAudio *strongSelf = weakSelf;
+        if (strongSelf) drainCaptureRing(strongSelf);
+    });
+    dispatch_resume(_drainSource);
     return self;
 }
 
 - (void)dealloc {
     [self stopCapture];
+    if (_drainSource) {
+        dispatch_source_cancel(_drainSource);
+        _drainSource = nil;
+    }
     free(_captureRing);
     free(_playbackRing);
 }
@@ -81,7 +92,6 @@ enum {
 }
 
 static void drainCaptureRing(SkydiveAudio *self) {
-    atomic_store_explicit(&self->_drainScheduled, false, memory_order_release);
     if (!atomic_load_explicit(&self->_running, memory_order_acquire)) return;
 
     uint64_t readIdx = atomic_load_explicit(&self->_captureRead, memory_order_relaxed);
@@ -141,7 +151,7 @@ static OSStatus captureCallback(void *context, AudioUnitRenderActionFlags *flags
         }
     }
 
-    // Write samples into lock-free SPSC capture ring buffer.
+    // Write samples into lock-free SPSC capture ring buffer and wake delivery queue without allocating.
     uint64_t writeIdx = atomic_load_explicit(&d->_captureWrite, memory_order_relaxed);
     uint64_t readIdx = atomic_load_explicit(&d->_captureRead, memory_order_acquire);
     uint64_t freeSpace = SkydiveCaptureRingCapacity - (writeIdx - readIdx);
@@ -155,15 +165,8 @@ static OSStatus captureCallback(void *context, AudioUnitRenderActionFlags *flags
             memcpy(d->_captureRing, d->_renderScratch + first, (size_t)((toCopy - first) * sizeof(int16_t)));
         }
         atomic_store_explicit(&d->_captureWrite, writeIdx + toCopy, memory_order_release);
-
-        bool expected = false;
-        if (atomic_compare_exchange_strong_explicit(&d->_drainScheduled, &expected, true,
-                                                    memory_order_acq_rel, memory_order_relaxed)) {
-            __weak SkydiveAudio *weakSelf = d;
-            dispatch_async(d->_deliveryQueue, ^{
-                SkydiveAudio *strongSelf = weakSelf;
-                if (strongSelf) drainCaptureRing(strongSelf);
-            });
+        if (d->_drainSource) {
+            dispatch_source_merge_data(d->_drainSource, 1);
         }
     }
     return noErr;
@@ -181,6 +184,10 @@ static OSStatus playbackCallback(void *context, AudioUnitRenderActionFlags *flag
         return noErr;
     }
 
+    for (UInt32 i = 1; i < output->mNumberBuffers; i++) {
+        memset(output->mBuffers[i].mData, 0, output->mBuffers[i].mDataByteSize);
+    }
+
     uint64_t readIdx = atomic_load_explicit(&d->_playbackRead, memory_order_relaxed);
     uint64_t clearTo = atomic_load_explicit(&d->_playbackClearTo, memory_order_acquire);
     if (clearTo > readIdx) {
@@ -191,13 +198,17 @@ static OSStatus playbackCallback(void *context, AudioUnitRenderActionFlags *flag
     uint64_t available = (writeIdx > readIdx) ? (writeIdx - readIdx) : 0;
 
     int16_t *dst = (int16_t *)output->mBuffers[0].mData;
-    if (available == 0) {
-        memset(dst, 0, output->mBuffers[0].mDataByteSize);
+    UInt32 maxOutputFrames = (UInt32)(output->mBuffers[0].mDataByteSize / sizeof(int16_t));
+    UInt32 requestedFrames = (count <= maxOutputFrames) ? count : maxOutputFrames;
+    if (available == 0 || requestedFrames == 0 || !dst) {
+        if (dst) {
+            memset(dst, 0, output->mBuffers[0].mDataByteSize);
+        }
         *flags |= kAudioUnitRenderAction_OutputIsSilence;
         return noErr;
     }
 
-    UInt32 toRead = (available >= count) ? count : (UInt32)available;
+    UInt32 toRead = (available >= requestedFrames) ? requestedFrames : (UInt32)available;
     uint64_t pos = readIdx & SkydivePlaybackRingMask;
     uint64_t first = SkydivePlaybackRingCapacity - pos;
     if (first > toRead) first = toRead;
@@ -205,8 +216,9 @@ static OSStatus playbackCallback(void *context, AudioUnitRenderActionFlags *flag
     if (toRead > first) {
         memcpy(dst + first, d->_playbackRing, (size_t)((toRead - first) * sizeof(int16_t)));
     }
-    if (toRead < count) {
-        memset(dst + toRead, 0, (size_t)((count - toRead) * sizeof(int16_t)));
+    size_t writtenBytes = (size_t)toRead * sizeof(int16_t);
+    if (writtenBytes < output->mBuffers[0].mDataByteSize) {
+        memset((uint8_t *)dst + writtenBytes, 0, output->mBuffers[0].mDataByteSize - writtenBytes);
     }
     atomic_store_explicit(&d->_playbackRead, readIdx + toRead, memory_order_release);
     return noErr;
@@ -219,7 +231,6 @@ static OSStatus playbackCallback(void *context, AudioUnitRenderActionFlags *flag
         atomic_store(&_status, 0);
         atomic_store(&_captureWrite, 0);
         atomic_store(&_captureRead, 0);
-        atomic_store(&_drainScheduled, false);
 
         AudioComponentDescription desc = {
             kAudioUnitType_Output,

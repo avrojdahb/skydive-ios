@@ -123,11 +123,19 @@ private actor VoiceVADWorker {
 
     static func activateAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
-            .playAndRecord,
-            mode: .voiceChat,
-            options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
-        )
+        do {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
+            )
+        } catch {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+            )
+        }
         try? session.setPreferredSampleRate(48_000)
         try? session.setPreferredIOBufferDuration(0.01)
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
@@ -285,12 +293,17 @@ private actor VoiceVADWorker {
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
-        speechContinuation?.resume()
-        speechContinuation = nil
+        resumeSpeechContinuation()
         setAssistantSpeaking(false)
         if state == .speaking && isActiveSession {
             state = .listening
         }
+    }
+
+    private func resumeSpeechContinuation() {
+        let cont = speechContinuation
+        speechContinuation = nil
+        cont?.resume()
     }
 
     private func speakWithDeepSeek(text: String, client: DeepSeekAPIClient) async throws {
@@ -345,14 +358,18 @@ private actor VoiceVADWorker {
 
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled {
+                    continuation.resume()
+                    return
+                }
+                self.resumeSpeechContinuation()
                 self.speechContinuation = continuation
                 self.synthesizer.speak(utterance)
             }
         } onCancel: {
             Task { @MainActor [weak self] in
                 self?.synthesizer.stopSpeaking(at: .immediate)
-                self?.speechContinuation?.resume()
-                self?.speechContinuation = nil
+                self?.resumeSpeechContinuation()
             }
         }
     }
@@ -460,9 +477,22 @@ private actor VoiceVADWorker {
 
     // MARK: - Apple Speech Recognition (Selectable Local Provider)
 
+    nonisolated private static func makeAppleRecognitionHandler(
+        onResult: @escaping @Sendable (String, Bool, Bool) -> Void
+    ) -> @Sendable (SFSpeechRecognitionResult?, (any Error)?) -> Void {
+        { result, error in
+            let transcript = result?.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isFinal = result?.isFinal ?? false
+            let hasError = error != nil
+            onResult(transcript, isFinal, hasError)
+        }
+    }
+
     private func startAppleSpeechRecognition() {
         stopAppleSpeechRecognition()
-        guard let recognizer = SFSpeechRecognizer(locale: Locale.current), recognizer.isAvailable else { return }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale.current)
+            ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+              recognizer.isAvailable else { return }
         speechRecognizer = recognizer
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -471,13 +501,10 @@ private actor VoiceVADWorker {
         }
         appleASRRequest = request
         appleLatestTranscript = ""
-        applePCMFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: true)
+        applePCMFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)
 
         let token = generation
-        appleASRTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            let transcript = result?.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let isFinal = result?.isFinal ?? false
-            let hasError = error != nil
+        let handler = Self.makeAppleRecognitionHandler { [weak self] transcript, isFinal, hasError in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == token, self.isActiveSession, self.state != .paused else { return }
                 if !transcript.isEmpty {
@@ -493,23 +520,32 @@ private actor VoiceVADWorker {
                 }
             }
         }
+        appleASRTask = recognizer.recognitionTask(with: request, resultHandler: handler)
     }
 
     private func appendPCMToAppleSpeech(_ data: Data, sampleRate: Double) {
         let count = data.count / MemoryLayout<Int16>.size
         guard count > 0, let request = appleASRRequest, state == .listening else { return }
-        guard let format = applePCMFormat
-            ?? AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else { return }
-        buffer.frameLength = AVAudioFrameCount(count)
-        if let dst = buffer.int16ChannelData?[0] {
-            data.withUnsafeBytes { raw in
-                if let src = raw.baseAddress {
-                    memcpy(dst, src, count * MemoryLayout<Int16>.size)
-                }
-            }
-            request.append(buffer)
+        let format: AVAudioFormat
+        if let cached = applePCMFormat, abs(cached.sampleRate - sampleRate) < 1.0 {
+            format = cached
+        } else if let created = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) {
+            applePCMFormat = created
+            format = created
+        } else {
+            return
         }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+              let dst = buffer.floatChannelData?[0] else { return }
+        buffer.frameLength = AVAudioFrameCount(count)
+        let scale: Float = 1.0 / 32768.0
+        data.withUnsafeBytes { raw in
+            let src = raw.bindMemory(to: Int16.self)
+            for i in 0..<count {
+                dst[i] = Float(src[i]) * scale
+            }
+        }
+        request.append(buffer)
     }
 
     private func scheduleAppleEOSCommit(token: UUID) {
@@ -553,9 +589,12 @@ private actor VoiceVADWorker {
         appleLatestTranscript = ""
     }
 
-    private static func requestSpeechRecognitionAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
+    nonisolated private static func requestSpeechRecognitionAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
         await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { status in
+            // SFSpeechRecognizer.requestAuthorization invokes its completion block on a background TCC queue.
+            // Marking both this helper nonisolated and the closure @Sendable prevents Swift 6's runtime
+            // @MainActor executor assertion (_swift_task_checkIsolatedSwift / dispatch_assert_queue_fail).
+            SFSpeechRecognizer.requestAuthorization { @Sendable status in
                 continuation.resume(returning: status)
             }
         }
@@ -713,15 +752,13 @@ private actor VoiceVADWorker {
 extension DeepSeekVoiceEngine: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
-            self?.speechContinuation?.resume()
-            self?.speechContinuation = nil
+            self?.resumeSpeechContinuation()
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
-            self?.speechContinuation?.resume()
-            self?.speechContinuation = nil
+            self?.resumeSpeechContinuation()
         }
     }
 }
