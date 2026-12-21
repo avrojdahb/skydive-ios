@@ -156,9 +156,15 @@ final class ProbeModel {
     }
     var glideStatus = ""
     func armGlide(goal: String, key: String?) {
+        let provider: (@Sendable () -> String?)?
+        if let key {
+            provider = { key }
+        } else {
+            provider = nil
+        }
         armGlide(
             goal: goal,
-            apiKeyProvider: key.map { value in { value } },
+            apiKeyProvider: provider,
             maximumActions: 15,
             maxDuration: 90,
             effort: .low
