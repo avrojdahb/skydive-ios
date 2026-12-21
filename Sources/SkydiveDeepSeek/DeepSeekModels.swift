@@ -359,6 +359,14 @@ public struct DeepSeekChatRequest: Encodable, Equatable, Sendable {
 }
 
 public struct DeepSeekUsageResponse: Codable, Equatable, Sendable {
+    public struct PromptDetails: Codable, Equatable, Sendable {
+        public let cachedTokens: Int?
+        private enum CodingKeys: String, CodingKey {
+            case cachedTokens = "cached_tokens"
+        }
+        public init(cachedTokens: Int? = nil) { self.cachedTokens = cachedTokens }
+    }
+
     public struct CompletionDetails: Codable, Equatable, Sendable {
         public let reasoningTokens: Int?
         private enum CodingKeys: String, CodingKey {
@@ -367,12 +375,60 @@ public struct DeepSeekUsageResponse: Codable, Equatable, Sendable {
         public init(reasoningTokens: Int? = nil) { self.reasoningTokens = reasoningTokens }
     }
 
+    public struct OpenCodeTokens: Codable, Equatable, Sendable {
+        public let input: Int?
+        public let output: Int?
+        public let reasoning: Int?
+        public let cacheRead: Int?
+
+        private enum CodingKeys: String, CodingKey {
+            case input, output, reasoning
+            case cacheRead = "cache_read"
+        }
+
+        public init(input: Int? = nil, output: Int? = nil, reasoning: Int? = nil, cacheRead: Int? = nil) {
+            self.input = input
+            self.output = output
+            self.reasoning = reasoning
+            self.cacheRead = cacheRead
+        }
+    }
+
+    public struct OpenCodeBilling: Codable, Equatable, Sendable {
+        public let billingSource: String?
+        public let listCost: Double?
+        public let allowance: Double?
+        public let tokens: OpenCodeTokens?
+
+        private enum CodingKeys: String, CodingKey {
+            case billingSource = "billing_source"
+            case listCost = "list_cost"
+            case allowance
+            case tokens
+        }
+
+        public init(
+            billingSource: String? = nil,
+            listCost: Double? = nil,
+            allowance: Double? = nil,
+            tokens: OpenCodeTokens? = nil
+        ) {
+            self.billingSource = billingSource
+            self.listCost = listCost
+            self.allowance = allowance
+            self.tokens = tokens
+        }
+    }
+
     public let promptTokens: Int
     public let completionTokens: Int
     public let totalTokens: Int
     public let promptCacheHitTokens: Int?
     public let promptCacheMissTokens: Int?
+    public let promptTokensDetails: PromptDetails?
     public let completionTokensDetails: CompletionDetails?
+    public let cost: Double?
+    public let opencode: OpenCodeBilling?
 
     private enum CodingKeys: String, CodingKey {
         case promptTokens = "prompt_tokens"
@@ -380,7 +436,18 @@ public struct DeepSeekUsageResponse: Codable, Equatable, Sendable {
         case totalTokens = "total_tokens"
         case promptCacheHitTokens = "prompt_cache_hit_tokens"
         case promptCacheMissTokens = "prompt_cache_miss_tokens"
+        case promptTokensDetails = "prompt_tokens_details"
         case completionTokensDetails = "completion_tokens_details"
+        case cost
+        case opencode
+    }
+
+    public var effectiveCacheHitTokens: Int {
+        promptCacheHitTokens ?? promptTokensDetails?.cachedTokens ?? opencode?.tokens?.cacheRead ?? 0
+    }
+
+    public var effectiveReasoningTokens: Int {
+        completionTokensDetails?.reasoningTokens ?? opencode?.tokens?.reasoning ?? 0
     }
 
     public init(
@@ -389,14 +456,20 @@ public struct DeepSeekUsageResponse: Codable, Equatable, Sendable {
         totalTokens: Int,
         promptCacheHitTokens: Int? = nil,
         promptCacheMissTokens: Int? = nil,
-        completionTokensDetails: CompletionDetails? = nil
+        promptTokensDetails: PromptDetails? = nil,
+        completionTokensDetails: CompletionDetails? = nil,
+        cost: Double? = nil,
+        opencode: OpenCodeBilling? = nil
     ) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
         self.totalTokens = totalTokens
         self.promptCacheHitTokens = promptCacheHitTokens
         self.promptCacheMissTokens = promptCacheMissTokens
+        self.promptTokensDetails = promptTokensDetails
         self.completionTokensDetails = completionTokensDetails
+        self.cost = cost
+        self.opencode = opencode
     }
 }
 

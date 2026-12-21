@@ -182,11 +182,12 @@ struct GlideReport: Codable, Sendable {
 
     func recordDeepSeekUsage(
         _ ledger: DeepSeekUsageLedger,
+        model: String = DeepSeekConfiguration.defaultModel,
         effort: DeepSeekReasoningEffort,
         voiceProvider: VoiceProviderMode
     ) {
         report.deepSeek = GlideReport.DeepSeekSummary(
-            model: DeepSeekConfiguration.defaultModel,
+            model: model,
             modelVersion: DeepSeekConfiguration.modelVersion,
             reasoningEffort: effort.rawValue,
             voiceProvider: voiceProvider.rawValue,
@@ -206,7 +207,7 @@ struct GlideReport: Codable, Sendable {
 
     func serviceError(code: String, arrival: Double) {
         let known: Set<String> = [
-            "unauthorized", "insufficient_balance", "rate_limited", "bad_request",
+            "unauthorized", "insufficient_balance", "forbidden", "rate_limited", "bad_request",
             "request_timeout", "payload_too_large", "server_error", "network_failure",
             "invalid_response", "tts_stream_error", "invalid_event"
         ]

@@ -78,10 +78,11 @@ struct DeepSeekKeychainVault: Sendable {
     }
 }
 
-/// Manages DeepSeek API credentials, user preferences (reasoning effort, voice provider, budgets),
-/// connection testing, and local numeric token/cost accounting.
+/// Manages OpenCode Go / DeepSeek API credentials, user preferences (provider, reasoning effort,
+/// voice provider, budgets), connection testing, OpenCode Go quota meters, and local numeric token/cost accounting.
 @MainActor @Observable final class GlideAccount {
     private enum Keys {
+        static let apiProvider = "deepseek.apiProvider"
         static let reasoningEffort = "deepseek.reasoningEffort"
         static let adaptiveEffort = "deepseek.adaptiveEffort"
         static let voiceProvider = "deepseek.voiceProvider"
@@ -103,10 +104,37 @@ struct DeepSeekKeychainVault: Sendable {
     private(set) var testingConnection = false
     private(set) var lastTestResult: DeepSeekConnectionTestResult?
     private(set) var lastTestError: String?
+    private(set) var openCodeGoUsage: OpenCodeGoUsageSnapshot?
     private(set) var cumulativeUsage = DeepSeekUsageLedger()
 
-    /// Convenience alias used across views to check whether DeepSeek credentials are ready.
+    /// Convenience alias used across views to check whether credentials are ready.
     var signedIn: Bool { hasAPIKey }
+
+    var apiProvider: DeepSeekAPIProvider {
+        didSet {
+            defaults.set(apiProvider.rawValue, forKey: Keys.apiProvider)
+            if oldValue != apiProvider {
+                lastTestResult = nil
+                lastTestError = nil
+                if apiProvider == .openCodeGo {
+                    // OpenCode Go does not serve DeepSeek's /v1/tools/asr or /v1/tools/tts; default safely to Apple Speech.
+                    if voiceProviderMode.usesDeepSeekASR || voiceProviderMode.usesDeepSeekTTS {
+                        voiceProviderMode = .appleLocalOnly
+                    }
+                } else {
+                    openCodeGoUsage = nil
+                }
+            }
+        }
+    }
+
+    var activeModelID: String {
+        apiProvider.defaultModel
+    }
+
+    var effectiveVoiceProviderMode: VoiceProviderMode {
+        apiProvider.supportsDeepSeekNativeSpeech ? voiceProviderMode : .appleLocalOnly
+    }
 
     var reasoningEffort: DeepSeekReasoningEffort {
         didSet { defaults.set(reasoningEffort.rawValue, forKey: Keys.reasoningEffort) }
@@ -154,9 +182,16 @@ struct DeepSeekKeychainVault: Sendable {
 
     init() {
         let d = UserDefaults.standard
+        let resolvedProvider = d.string(forKey: Keys.apiProvider).flatMap(DeepSeekAPIProvider.init(rawValue:)) ?? .openCodeGo
+        apiProvider = resolvedProvider
         reasoningEffort = d.string(forKey: Keys.reasoningEffort).flatMap(DeepSeekReasoningEffort.init(rawValue:)) ?? .low
         adaptiveEffort = d.object(forKey: Keys.adaptiveEffort) as? Bool ?? true
-        voiceProviderMode = d.string(forKey: Keys.voiceProvider).flatMap(VoiceProviderMode.init(rawValue:)) ?? .deepseekAll
+        let savedVoiceMode = d.string(forKey: Keys.voiceProvider).flatMap(VoiceProviderMode.init(rawValue:))
+        if let savedVoiceMode {
+            voiceProviderMode = resolvedProvider.supportsDeepSeekNativeSpeech ? savedVoiceMode : .appleLocalOnly
+        } else {
+            voiceProviderMode = resolvedProvider.defaultVoiceProviderMode
+        }
         deepSeekVoice = d.string(forKey: Keys.deepSeekVoice).flatMap(DeepSeekVoice.init(rawValue:)) ?? .stella
         appleVoiceIdentifier = d.string(forKey: Keys.appleVoiceID) ?? ""
         spokenRepliesEnabled = d.object(forKey: Keys.spokenReplies) as? Bool ?? true
@@ -178,8 +213,12 @@ struct DeepSeekKeychainVault: Sendable {
 
     func saveAPIKey(_ key: String) throws {
         try vault.saveAPIKey(key)
+        if let inferred = DeepSeekAPIProvider.inferred(fromAPIKey: key), apiProvider != inferred {
+            apiProvider = inferred
+        }
         lastTestResult = nil
         lastTestError = nil
+        openCodeGoUsage = nil
         restoreIfNeeded()
     }
 
@@ -187,6 +226,7 @@ struct DeepSeekKeychainVault: Sendable {
         try vault.clearAPIKey()
         lastTestResult = nil
         lastTestError = nil
+        openCodeGoUsage = nil
         restoreIfNeeded()
     }
 
@@ -194,13 +234,17 @@ struct DeepSeekKeychainVault: Sendable {
         vault.readAPIKey()
     }
 
-    func makeClientConfiguration() -> DeepSeekConfiguration {
-        let url = defaults.string(forKey: Keys.baseURL).flatMap(URL.init(string:)) ?? DeepSeekConfiguration.defaultBaseURL
+    func makeClientConfiguration(sessionID: String = UUID().uuidString) -> DeepSeekConfiguration {
+        let overrideURL = defaults.string(forKey: Keys.baseURL).flatMap(URL.init(string:))
+        let baseURL = overrideURL ?? apiProvider.defaultBaseURL
         return DeepSeekConfiguration(
-            baseURL: url,
-            model: DeepSeekConfiguration.defaultModel,
+            provider: apiProvider,
+            baseURL: baseURL,
+            model: apiProvider.defaultModel,
             reasoningEffort: reasoningEffort,
-            adaptiveEffort: adaptiveEffort
+            adaptiveEffort: adaptiveEffort,
+            requestTimeout: apiProvider == .openCodeGo ? 60 : 45,
+            sessionID: sessionID
         )
     }
 
@@ -214,7 +258,7 @@ struct DeepSeekKeychainVault: Sendable {
 
     func makeVoiceConfiguration() -> DeepSeekVoiceEngine.Configuration {
         DeepSeekVoiceEngine.Configuration(
-            providerMode: voiceProviderMode,
+            providerMode: effectiveVoiceProviderMode,
             deepSeekVoice: deepSeekVoice,
             appleVoiceIdentifier: appleVoiceIdentifier,
             spokenRepliesEnabled: spokenRepliesEnabled,
@@ -222,10 +266,10 @@ struct DeepSeekKeychainVault: Sendable {
         )
     }
 
-    func makeAPIClient() -> DeepSeekAPIClient {
+    func makeAPIClient(sessionID: String = UUID().uuidString) -> DeepSeekAPIClient {
         let keychain = vault
         return DeepSeekAPIClient(
-            configuration: makeClientConfiguration(),
+            configuration: makeClientConfiguration(sessionID: sessionID),
             apiKeyProvider: { keychain.readAPIKey() }
         )
     }
@@ -242,9 +286,20 @@ struct DeepSeekKeychainVault: Sendable {
             lastTestResult = result
             let usage = await client.usageLedger
             recordUsageDelta(usage)
+            if apiProvider == .openCodeGo {
+                openCodeGoUsage = try? await client.fetchOpenCodeGoUsage()
+            }
         } catch {
             lastTestResult = nil
             lastTestError = error.localizedDescription
+        }
+    }
+
+    func refreshOpenCodeGoUsage() async {
+        guard hasAPIKey, apiProvider == .openCodeGo else { return }
+        let client = makeAPIClient()
+        if let snapshot = try? await client.fetchOpenCodeGoUsage() {
+            openCodeGoUsage = snapshot
         }
     }
 

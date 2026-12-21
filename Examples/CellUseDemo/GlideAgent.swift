@@ -31,11 +31,16 @@ actor GlideAgent: PhoneAgent {
     init(
         apiKeyProvider: @escaping @Sendable () -> String?,
         goal: String,
+        provider: DeepSeekAPIProvider = .openCodeGo,
         maximumActions: Int = 15,
         effort: DeepSeekReasoningEffort = .low,
         update: @escaping @Sendable (String) async -> Void
     ) {
-        let config = DeepSeekConfiguration(reasoningEffort: effort)
+        let config = DeepSeekConfiguration(
+            provider: provider,
+            reasoningEffort: effort,
+            requestTimeout: provider == .openCodeGo ? 60 : 45
+        )
         let apiClient = DeepSeekAPIClient(configuration: config, apiKeyProvider: apiKeyProvider)
         self.client = apiClient
         self.delegate = DeepSeekPhoneAgent(
@@ -53,6 +58,7 @@ actor GlideAgent: PhoneAgent {
     init(
         key: String,
         goal: String,
+        provider: DeepSeekAPIProvider = .openCodeGo,
         maximumActions: Int = 15,
         effort: DeepSeekReasoningEffort = .low,
         update: @escaping @Sendable (String) async -> Void
@@ -60,6 +66,7 @@ actor GlideAgent: PhoneAgent {
         self.init(
             apiKeyProvider: { key },
             goal: goal,
+            provider: provider,
             maximumActions: maximumActions,
             effort: effort,
             update: update

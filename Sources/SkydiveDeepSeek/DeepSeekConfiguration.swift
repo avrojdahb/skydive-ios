@@ -78,12 +78,126 @@ public enum VoiceProviderMode: String, Codable, CaseIterable, Sendable, Identifi
     }
 }
 
-/// Configuration for the official DeepSeek V4.1-Flash-1214 API client.
+/// Supported inference API providers for DeepSeek V4.1-Flash-1214.
+public enum DeepSeekAPIProvider: String, Codable, CaseIterable, Sendable, Identifiable {
+    case openCodeGo
+    case directDeepSeek
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .openCodeGo: "OpenCode Go"
+        case .directDeepSeek: "DeepSeek API (Direct)"
+        }
+    }
+
+    public var defaultBaseURL: URL {
+        switch self {
+        case .openCodeGo: URL(string: "https://opencode.ai/inference/go/openai/v1")!
+        case .directDeepSeek: URL(string: "https://api.deepseek.com")!
+        }
+    }
+
+    public var defaultModel: String {
+        switch self {
+        case .openCodeGo: "deepseek-v4.1-flash"
+        case .directDeepSeek: "deepseek-flash"
+        }
+    }
+
+    /// OpenCode Go requires a stable `x-opencode-session` header on every inference request
+    /// (returns HTTP 400 MissingSessionID otherwise) and enables per-conversation routing & caching.
+    public var requiresSessionHeader: Bool {
+        self == .openCodeGo
+    }
+
+    /// DeepSeek's proprietary `/v1/tools/asr` and `/v1/tools/tts` endpoints only exist on `api.deepseek.com`.
+    public var supportsDeepSeekNativeSpeech: Bool {
+        self == .directDeepSeek
+    }
+
+    public var defaultVoiceProviderMode: VoiceProviderMode {
+        switch self {
+        case .openCodeGo: .appleLocalOnly
+        case .directDeepSeek: .deepseekAll
+        }
+    }
+
+    public var hostDisplayName: String {
+        switch self {
+        case .openCodeGo: "opencode.ai"
+        case .directDeepSeek: "api.deepseek.com"
+        }
+    }
+
+    public var goUsageURL: URL? {
+        switch self {
+        case .openCodeGo: URL(string: "https://opencode.ai/inference/go/v1/usage")
+        case .directDeepSeek: nil
+        }
+    }
+
+    /// Infers provider when a key uses an unmistakable provider prefix (e.g. `oc_sk_...` for OpenCode).
+    public static func inferred(fromAPIKey rawKey: String) -> DeepSeekAPIProvider? {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("oc_") {
+            return .openCodeGo
+        }
+        return nil
+    }
+}
+
+/// Live quota meters returned by `GET https://opencode.ai/inference/go/v1/usage`.
+public struct OpenCodeGoUsageSnapshot: Codable, Equatable, Sendable {
+    public struct Meter: Codable, Equatable, Sendable {
+        public let status: String
+        public let percent: Int
+        public let resetsAt: String?
+
+        public init(status: String, percent: Int, resetsAt: String? = nil) {
+            self.status = status
+            self.percent = percent
+            self.resetsAt = resetsAt
+        }
+    }
+
+    public struct UsageMeters: Codable, Equatable, Sendable {
+        public let rolling: Meter?
+        public let weekly: Meter?
+        public let monthly: Meter?
+
+        public init(rolling: Meter? = nil, weekly: Meter? = nil, monthly: Meter? = nil) {
+            self.rolling = rolling
+            self.weekly = weekly
+            self.monthly = monthly
+        }
+    }
+
+    public let usage: UsageMeters
+
+    public init(usage: UsageMeters) {
+        self.usage = usage
+    }
+
+    public var compactSummary: String {
+        var parts: [String] = []
+        if let r = usage.rolling { parts.append("5h: \(r.percent)%") }
+        if let w = usage.weekly { parts.append("7d: \(w.percent)%") }
+        if let m = usage.monthly { parts.append("30d: \(m.percent)%") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Configuration for the DeepSeek V4.1-Flash-1214 API client (supports both OpenCode Go and Direct DeepSeek API).
 public struct DeepSeekConfiguration: Codable, Equatable, Sendable {
     public static let defaultBaseURL = URL(string: "https://api.deepseek.com")!
+    public static let openCodeGoBaseURL = URL(string: "https://opencode.ai/inference/go/openai/v1")!
     public static let defaultModel = "deepseek-flash"
+    public static let openCodeGoDefaultModel = "deepseek-v4.1-flash"
     public static let modelVersion = "DeepSeek-V4.1-Flash-1214"
 
+    public var provider: DeepSeekAPIProvider
     public var baseURL: URL
     public var model: String
     public var reasoningEffort: DeepSeekReasoningEffort
@@ -93,20 +207,34 @@ public struct DeepSeekConfiguration: Codable, Equatable, Sendable {
     public var maxRetries: Int
     public var maxTokens: Int
     public var userID: String?
+    public var sessionID: String
 
     public init(
-        baseURL: URL = DeepSeekConfiguration.defaultBaseURL,
-        model: String = DeepSeekConfiguration.defaultModel,
+        provider: DeepSeekAPIProvider = .directDeepSeek,
+        baseURL: URL? = nil,
+        model: String? = nil,
         reasoningEffort: DeepSeekReasoningEffort = .low,
         adaptiveEffort: Bool = true,
         requestTimeout: TimeInterval = 45,
         speechTimeout: TimeInterval = 30,
         maxRetries: Int = 2,
         maxTokens: Int = 4096,
-        userID: String? = nil
+        userID: String? = nil,
+        sessionID: String = UUID().uuidString
     ) {
-        self.baseURL = baseURL
-        self.model = model
+        let resolvedBaseURL = baseURL ?? provider.defaultBaseURL
+        let resolvedProvider: DeepSeekAPIProvider
+        if provider == .directDeepSeek,
+           let host = resolvedBaseURL.host?.lowercased(),
+           host == "opencode.ai" || host.hasSuffix(".opencode.ai") {
+            resolvedProvider = .openCodeGo
+        } else {
+            resolvedProvider = provider
+        }
+        self.provider = resolvedProvider
+        self.baseURL = resolvedBaseURL
+        let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.model = (trimmedModel?.isEmpty == false) ? trimmedModel! : resolvedProvider.defaultModel
         self.reasoningEffort = reasoningEffort
         self.adaptiveEffort = adaptiveEffort
         self.requestTimeout = max(5, requestTimeout)
@@ -114,6 +242,30 @@ public struct DeepSeekConfiguration: Codable, Equatable, Sendable {
         self.maxRetries = max(0, min(5, maxRetries))
         self.maxTokens = max(64, min(384_000, maxTokens))
         self.userID = userID
+        let trimmedSession = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.sessionID = trimmedSession.isEmpty ? UUID().uuidString : trimmedSession
+    }
+
+    public static func openCodeGo(
+        model: String = DeepSeekConfiguration.openCodeGoDefaultModel,
+        reasoningEffort: DeepSeekReasoningEffort = .low,
+        adaptiveEffort: Bool = true,
+        requestTimeout: TimeInterval = 60,
+        maxRetries: Int = 2,
+        maxTokens: Int = 4096,
+        sessionID: String = UUID().uuidString
+    ) -> DeepSeekConfiguration {
+        DeepSeekConfiguration(
+            provider: .openCodeGo,
+            baseURL: DeepSeekConfiguration.openCodeGoBaseURL,
+            model: model,
+            reasoningEffort: reasoningEffort,
+            adaptiveEffort: adaptiveEffort,
+            requestTimeout: requestTimeout,
+            maxRetries: maxRetries,
+            maxTokens: maxTokens,
+            sessionID: sessionID
+        )
     }
 
     public var chatCompletionsURL: URL {
@@ -126,6 +278,14 @@ public struct DeepSeekConfiguration: Codable, Equatable, Sendable {
 
     public var ttsHTTPURL: URL {
         endpointURL(path: "v1/tools/tts")
+    }
+
+    public var openCodeGoUsageURL: URL? {
+        guard provider == .openCodeGo else { return nil }
+        if let host = baseURL.host?.lowercased(), host == "opencode.ai" || host.hasSuffix(".opencode.ai") {
+            return provider.goUsageURL
+        }
+        return endpointURL(path: "usage")
     }
 
     public func ttsWebSocketURL(
@@ -154,7 +314,7 @@ public struct DeepSeekConfiguration: Codable, Equatable, Sendable {
         var trimmed = baseURL.absoluteString
         while trimmed.hasSuffix("/") { trimmed.removeLast() }
         let suffix = path.hasPrefix("/") ? String(path.dropFirst()) : path
-        // Avoid duplicating /v1 when caller sets baseURL to https://api.deepseek.com/v1
+        // Avoid duplicating /v1 when caller sets baseURL ending with /v1
         if trimmed.hasSuffix("/v1"), suffix.hasPrefix("v1/") {
             let withoutV1 = String(suffix.dropFirst(3))
             return URL(string: "\(trimmed)/\(withoutV1)") ?? baseURL.appendingPathComponent(withoutV1)
@@ -175,7 +335,7 @@ public enum DeepSeekTTSStreamFormat: String, Codable, Sendable {
     case opus
 }
 
-/// Typed DeepSeek API errors mapped to https://api-docs.deepseek.com/quick_start/error_codes/.
+/// Typed API errors mapped to DeepSeek and OpenCode Go status codes.
 /// Error messages never expose API keys or raw user screen/audio payloads.
 public enum DeepSeekError: Error, LocalizedError, Equatable, Sendable {
     case missingAPIKey
@@ -183,6 +343,7 @@ public enum DeepSeekError: Error, LocalizedError, Equatable, Sendable {
     case invalidRequest(String)
     case unauthorized
     case insufficientBalance
+    case forbidden(String)
     case badRequest(statusCode: Int, message: String)
     case requestTimeout
     case payloadTooLarge
@@ -208,33 +369,35 @@ public enum DeepSeekError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .missingAPIKey:
-            "Add your DeepSeek API key in Settings first."
+            "Add your OpenCode Go or DeepSeek API key in Settings first."
         case .invalidBaseURL:
-            "Invalid DeepSeek API base URL."
+            "Invalid API base URL."
         case .invalidRequest(let detail):
-            "Invalid DeepSeek request: \(detail)"
+            "Invalid API request: \(detail)"
         case .unauthorized:
-            "DeepSeek rejected your API key (HTTP 401). Check the key in Settings."
+            "API rejected your key (HTTP 401). Check your OpenCode Go or DeepSeek key in Settings."
         case .insufficientBalance:
-            "DeepSeek account balance is insufficient (HTTP 402). Top up your DeepSeek balance."
+            "Account balance or Go allowance is insufficient (HTTP 402). Check your plan or balance."
+        case .forbidden(let detail):
+            "Access denied (HTTP 403): \(detail)"
         case .badRequest(let code, let message):
-            "DeepSeek rejected the request (HTTP \(code)): \(message)"
+            "API rejected the request (HTTP \(code)): \(message)"
         case .requestTimeout:
-            "DeepSeek request timed out (HTTP 408). Check your connection and try again."
+            "API request timed out (HTTP 408). Check your connection and try again."
         case .payloadTooLarge:
-            "Upload exceeded DeepSeek's size limit (HTTP 413)."
+            "Upload exceeded the API size limit (HTTP 413)."
         case .rateLimited:
-            "DeepSeek rate limit reached (HTTP 429). Retrying shortly."
+            "Rate limit reached (HTTP 429). Retrying shortly."
         case .serverError(let code, let message):
-            "DeepSeek server error (HTTP \(code)): \(message)"
+            "API server error (HTTP \(code)): \(message)"
         case .networkFailure(let detail):
-            "Network error reaching DeepSeek: \(detail)"
+            "Network error reaching API: \(detail)"
         case .invalidResponse(let detail):
-            "Unexpected response from DeepSeek: \(detail)"
+            "Unexpected API response: \(detail)"
         case .speechValidationFailed(let detail):
             "Speech request validation failed: \(detail)"
         case .ttsStreamError(let code, let message):
-            "DeepSeek speech synthesis failed (\(code)): \(message)"
+            "Speech synthesis failed (\(code)): \(message)"
         case .cancelled:
             "Request cancelled."
         }

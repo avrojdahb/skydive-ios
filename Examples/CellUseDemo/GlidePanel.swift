@@ -62,7 +62,7 @@ struct GlidePanel: View {
                     Stepper("Max \(maxActions) actions", value: $maxActions, in: 3...50)
                         .fixedSize()
                 }
-                Text("Sends compressed screenshots on demand to DeepSeek V4.1-Flash-1214 (api.deepseek.com). Stops before sensitive or destructive actions.")
+                Text("Sends compressed screenshots on demand to DeepSeek V4.1-Flash-1214 via \(activeProvider.displayName) (\(activeProvider.hostDisplayName)). Stops before sensitive or destructive actions.")
             } else {
                 HStack {
                     ForEach(["Scroll down", "Tap General", "Type Hello"], id: \.self) { sample in
@@ -109,9 +109,17 @@ struct GlidePanel: View {
         }
     }
 
+    private var activeProvider: DeepSeekAPIProvider {
+        let trimmed = overrideKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, let inferred = DeepSeekAPIProvider.inferred(fromAPIKey: trimmed) {
+            return inferred
+        }
+        return account?.apiProvider ?? .openCodeGo
+    }
+
     private var confirmationTitle: String {
         vision
-            ? "Send screenshots to DeepSeek and allow up to \(maxActions) actions?"
+            ? "Send screenshots to \(activeProvider.displayName) and allow up to \(maxActions) actions?"
             : "Allow one action in the next app?"
     }
 
@@ -136,6 +144,7 @@ struct GlidePanel: View {
             model.armGlide(
                 goal: command,
                 apiKeyProvider: keyProvider,
+                apiProvider: activeProvider,
                 maximumActions: maxActions,
                 maxDuration: Double(account?.maxTaskDurationSeconds ?? 90),
                 effort: effort

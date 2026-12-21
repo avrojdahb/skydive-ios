@@ -18,16 +18,16 @@
 Skydive lets you control your iPhone by voice across apps using the official **DeepSeek-V4.1-Flash-1214** (`deepseek-flash`) API—running entirely on your iPhone after initial installation and pairing, with no intermediary server, desktop companion, ChatGPT account, or WebRTC dependency.
 
 > [!NOTE]
-> **Standalone DeepSeek V4.1-Flash-1214 Edition · Swift 6**<br>
-> Connects directly from your iPhone to `https://api.deepseek.com` using your own DeepSeek API key stored securely in the iOS Keychain. Preserves Skydive’s native DeviceHub phone control, embedded local VPN tunnel, Dynamic Island Live Activities, Metal glass mark, and Action Button shortcut.
+> **Standalone DeepSeek V4.1-Flash-1214 Edition · OpenCode Go & Direct DeepSeek · Swift 6**<br>
+> Works out of the box with your **OpenCode Go API key** (`https://opencode.ai/inference/go/openai/v1`, model `deepseek-v4.1-flash`) or a **Direct DeepSeek API key** (`https://api.deepseek.com`, model `deepseek-flash`) stored securely in the iOS Keychain. Preserves Skydive’s native DeviceHub phone control, embedded local VPN tunnel, Dynamic Island Live Activities, Metal glass mark, and Action Button shortcut.
 
 ## First session
 
 | | On your iPhone |
 |:--:|:--|
-| **01** | **Add your DeepSeek API key.** Open Skydive and tap **Add DeepSeek API key** (or **Settings → DeepSeek API**). Your key is stored in the iPhone Keychain (`WhenUnlockedThisDeviceOnly`). Tap **Test DeepSeek connection** to verify `deepseek-flash` reachability and latency. |
+| **01** | **Add your OpenCode Go (or DeepSeek) API key.** Open Skydive and tap **Add API key** (or **Settings → DeepSeek / OpenCode Go API**). Select **OpenCode Go** (default) or **DeepSeek API (Direct)**, paste your key (stored in Keychain `WhenUnlockedThisDeviceOnly`), and tap **Test connection**. *(On OpenCode Go, make sure **Global** is enabled under **OpenCode Console → Settings → Privacy → Regions** for DeepSeek V4.1 Flash 1214.)* |
 | **02** | **Set up phone control.** Keep Wi-Fi on and your phone upright. Allow Local Network access and the local VPN. If prompted, follow the pairing instructions below. |
-| **03** | **Configure voice & reasoning (optional).** Choose **DeepSeek Speech** (`/v1/tools/asr` + streaming `/v1/tools/tts` with Stella or Tide) or **Apple On-Device Speech** (`SFSpeechRecognizer` + `AVSpeechSynthesizer`), plus reasoning effort (`Fast`, `Low`, `High`, `Max`) and task budgets. |
+| **03** | **Configure voice & reasoning (optional).** On **OpenCode Go**, Skydive uses **Apple On-Device Speech** (`SFSpeechRecognizer` + `AVSpeechSynthesizer`) automatically at no extra cost. On **Direct DeepSeek API**, you can also choose **DeepSeek Speech** (`/v1/tools/asr` + streaming `/v1/tools/tts` with Stella or Tide). Configure reasoning effort (`Fast`, `Low`, `High`, `Max`) and task budgets anytime. |
 | **04** | **Start session.** Confirm sharing and allow the microphone. Wait for **Listening**, then speak any multi-step instruction. Tap the Dynamic Island or Live Activity to return to Skydive, choose **Pause** or **Interrupt**, or tap **Stop session** to finish. |
 
 <details>
@@ -76,13 +76,12 @@ The [build script](Scripts/build-macos.sh) fetches the pinned DeviceHub dependen
 
 Select the **CellUseDemo** scheme and your connected iPhone in Xcode, then choose **Product → Run** to sign and install **Skydive**. Once installed and paired, unplug the Mac—Skydive runs standalone on your iPhone.
 
-## DeepSeek V4.1-Flash-1214 Integration
+## DeepSeek V4.1-Flash-1214 Integration (OpenCode Go & Direct API)
 
-- **Base URL:** `https://api.deepseek.com`
-- **Model:** `deepseek-flash` (`DeepSeek-V4.1-Flash-1214`)
-- **Chat Completions:** `POST /chat/completions` with native multimodal JPEG screenshot input, 11 validated phone-control tools (`tap`, `swipe`, `scroll`, `type_text`, `press_home`, `open_app`, `inspect_screen`, `wait`, `ask_user`, `respond`, `finish_task`), SSE streaming, thinking/non-thinking modes, configurable `reasoning_effort`, and full `reasoning_content` preservation across tool-call turns.
-- **Speech Recognition:** `POST /v1/tools/asr` (utterance-based 16 kHz mono 16-bit PCM WAV segmented locally by on-device VAD & end-of-speech detection; DeepSeek ASR does not stream) or selectable **Apple Speech** (`SFSpeechRecognizer`).
-- **Text-to-Speech:** `wss://api.deepseek.com/v1/tools/tts` streaming 24 kHz mono PCM (voices: `stella`, `tide`) with `POST /v1/tools/tts` HTTP fallback, or selectable **Apple `AVSpeechSynthesizer`**.
+- **OpenCode Go (default):** `POST https://opencode.ai/inference/go/openai/v1/chat/completions`, model `deepseek-v4.1-flash`, sends a stable `x-opencode-session` header per session and `User-Agent: Skydive-iOS/1.0`, and reads live 5h/weekly/monthly quota meters from `GET https://opencode.ai/inference/go/v1/usage`.
+- **Direct DeepSeek API:** `POST https://api.deepseek.com/chat/completions`, model `deepseek-flash` (`DeepSeek-V4.1-Flash-1214`), plus native DeepSeek ASR (`POST /v1/tools/asr`) and streaming WebSocket TTS (`wss://api.deepseek.com/v1/tools/tts`).
+- **Chat Completions:** Native multimodal JPEG screenshot input, 11 validated phone-control tools (`tap`, `swipe`, `scroll`, `type_text`, `press_home`, `open_app`, `inspect_screen`, `wait`, `ask_user`, `respond`, `finish_task`), SSE streaming, thinking/non-thinking modes, configurable `reasoning_effort`, and full `reasoning_content` preservation across tool-call turns.
+- **Speech Pipeline:** On-device **Apple Speech** (`SFSpeechRecognizer` + `AVSpeechSynthesizer`, default on OpenCode Go) or **DeepSeek Speech** (`/v1/tools/asr` + `/v1/tools/tts`, selectable on Direct DeepSeek API).
 - **On-demand screen capture:** Screenshots are never continuously uploaded while idle. Skydive compresses and sends a fresh settled portrait screenshot only while executing an active user request.
 
 ## Opening apps

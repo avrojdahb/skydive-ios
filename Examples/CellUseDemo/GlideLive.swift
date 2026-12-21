@@ -307,8 +307,9 @@ import UserNotifications
         if let account = finishingAccount {
             diagnostics.recordDeepSeekUsage(
                 currentUsage,
+                model: account.activeModelID,
                 effort: account.reasoningEffort,
-                voiceProvider: account.voiceProviderMode
+                voiceProvider: account.effectiveVoiceProviderMode
             )
             account.recordUsageDelta(currentUsage)
         }
@@ -413,9 +414,10 @@ import UserNotifications
                 self.display(SessionNote(.help, notice), isServerEvent: true)
                 self.phase = .listening
                 self.activity.update(.sharing)
-                if dsError == .unauthorized || dsError == .insufficientBalance {
+                switch dsError {
+                case .unauthorized, .insufficientBalance, .forbidden:
                     await self.voice.speak(notice)
-                } else {
+                default:
                     await self.voice.speak("I hit a connection error. Please try again.")
                 }
                 await self.syncUsageFromClient()
@@ -1296,6 +1298,7 @@ import UserNotifications
         switch error {
         case .unauthorized: "unauthorized"
         case .insufficientBalance: "insufficient_balance"
+        case .forbidden: "forbidden"
         case .rateLimited: "rate_limited"
         case .badRequest: "bad_request"
         case .requestTimeout: "request_timeout"

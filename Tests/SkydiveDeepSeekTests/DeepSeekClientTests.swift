@@ -392,3 +392,171 @@ actor MockWebSocketTransport: DeepSeekWebSocketTransport {
     // CJK characters count as 2, ASCII counts as 1.
     #expect(DeepSeekPricing.ttsBilledCharacterCount(for: "你好AB") == 6)
 }
+
+@Test func openCodeGoSendsRequiredSessionHeaderCustomUserAgentAndModelID() async throws {
+    let transport = MockHTTPTransport()
+    let sessionID = "skydive-session-test-123"
+    let config = DeepSeekConfiguration.openCodeGo(sessionID: sessionID)
+    #expect(config.provider == .openCodeGo)
+    #expect(config.chatCompletionsURL.absoluteString == "https://opencode.ai/inference/go/openai/v1/chat/completions")
+    #expect(config.model == "deepseek-v4.1-flash")
+    #expect(DeepSeekAPIProvider.inferred(fromAPIKey: "oc_sk_live_abc123456") == .openCodeGo)
+
+    let okPayload = """
+    {
+      "id": "chatcmpl-ocg-1",
+      "model": "deepseek-v4.1-flash",
+      "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+      "usage": {
+        "prompt_tokens": 1200,
+        "completion_tokens": 200,
+        "total_tokens": 1400,
+        "prompt_tokens_details": {"cached_tokens": 900},
+        "cost": 0.0,
+        "opencode": {
+          "billing_source": "go",
+          "list_cost": 0.00025,
+          "allowance": 0.00025,
+          "tokens": {"input": 300, "output": 200, "reasoning": 50, "cache_read": 900}
+        }
+      }
+    }
+    """
+    await transport.enqueue { _ in
+        DeepSeekHTTPResponse(statusCode: 200, headers: [:], data: Data(okPayload.utf8))
+    }
+    await transport.enqueueStream { _ in
+        let sse = """
+        data: {"id":"ocg-s1","model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"Ready"}}]}
+
+        data: {"id":"ocg-s1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":80}}}
+
+        data: [DONE]
+
+        """
+        let stream = AsyncThrowingStream<Data, Error> { c in
+            c.yield(Data(sse.utf8))
+            c.finish()
+        }
+        return DeepSeekHTTPStreamResponse(statusCode: 200, headers: [:], chunks: stream)
+    }
+
+    let client = DeepSeekAPIClient(
+        configuration: config,
+        apiKeyProvider: { "oc_sk_test_secret_999" },
+        http: transport
+    )
+
+    let ping = try await client.testConnection()
+    #expect(ping.model == "deepseek-v4.1-flash")
+    #expect(ping.responsePreview == "OK")
+
+    let streamTurn = try await client.streamChatCompletion(
+        DeepSeekChatRequest(model: config.model, messages: [.user("Hi")], effort: .low, stream: true)
+    ) { _ in }
+    #expect(streamTurn.content == "Ready")
+
+    let requests = await transport.recordedRequests
+    #expect(requests.count == 2)
+    for req in requests {
+        #expect(req.url?.absoluteString == "https://opencode.ai/inference/go/openai/v1/chat/completions")
+        #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer oc_sk_test_secret_999")
+        #expect(req.value(forHTTPHeaderField: "User-Agent") == "Skydive-iOS/1.0")
+        #expect(req.value(forHTTPHeaderField: "x-opencode-session") == sessionID)
+    }
+
+    let ledger = await client.usageLedger
+    #expect(ledger.cacheHitTokens == 980)
+    #expect(ledger.reasoningTokens == 50)
+}
+
+@Test func openCodeGoQuotaEndpointAndRegionForbiddenRedaction() async throws {
+    let transport = MockHTTPTransport()
+    let usageJSON = """
+    {
+      "usage": {
+        "rolling": {"status": "ok", "percent": 18, "resetsAt": "2026-12-21T22:00:00.000Z"},
+        "weekly": {"status": "ok", "percent": 7, "resetsAt": "2026-12-28T00:00:00.000Z"},
+        "monthly": {"status": "ok", "percent": 4, "resetsAt": "2027-01-01T00:00:00.000Z"}
+      }
+    }
+    """
+    await transport.enqueue { _ in
+        DeepSeekHTTPResponse(statusCode: 200, headers: [:], data: Data(usageJSON.utf8))
+    }
+    await transport.enqueue { _ in
+        let body = #"{"type":"error","error":{"type":"permission_error","message":"Region restricted for key oc_sk_should_never_leak_12345"}}"#
+        return DeepSeekHTTPResponse(statusCode: 403, headers: [:], data: Data(body.utf8))
+    }
+
+    let client = DeepSeekAPIClient(
+        configuration: .openCodeGo(),
+        apiKeyProvider: { "oc_sk_should_never_leak_12345" },
+        http: transport
+    )
+
+    let snapshot = try await client.fetchOpenCodeGoUsage()
+    #expect(snapshot.usage.rolling?.percent == 18)
+    #expect(snapshot.usage.weekly?.percent == 7)
+    #expect(snapshot.usage.monthly?.percent == 4)
+    #expect(snapshot.compactSummary == "5h: 18% · 7d: 7% · 30d: 4%")
+
+    let firstReq = await transport.recordedRequests.first
+    #expect(firstReq?.url?.absoluteString == "https://opencode.ai/inference/go/v1/usage")
+    #expect(firstReq?.httpMethod == "GET")
+    #expect(firstReq?.value(forHTTPHeaderField: "Authorization") == "Bearer oc_sk_should_never_leak_12345")
+
+    do {
+        _ = try await client.testConnection()
+        Issue.record("Expected HTTP 403 forbidden error")
+    } catch let error as DeepSeekError {
+        if case .forbidden(let detail) = error {
+            #expect(detail.contains("Global"))
+            #expect(!detail.contains("oc_sk_should_never_leak_12345"))
+            #expect(detail.contains("[REDACTED]"))
+        } else {
+            Issue.record("Expected .forbidden, got \(error)")
+        }
+    }
+}
+
+@Test func openCodeGoGuardsNativeDeepSeekSpeechEndpoints() async {
+    let transport = MockHTTPTransport()
+    let client = DeepSeekAPIClient(
+        configuration: .openCodeGo(),
+        apiKeyProvider: { "oc_sk_test_only" },
+        http: transport
+    )
+
+    let wav = WAVEncoder.encodeMono16BitPCM(samples: [100, -100, 100, -100], sampleRate: 16_000)
+    do {
+        _ = try await client.transcribeAudio(wavData: wav)
+        Issue.record("Expected ASR to be rejected when provider is OpenCode Go")
+    } catch let error as DeepSeekError {
+        if case .speechValidationFailed(let msg) = error {
+            #expect(msg.contains("Apple On-Device Speech"))
+        } else {
+            Issue.record("Unexpected error: \(error)")
+        }
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+
+    do {
+        _ = try await client.synthesizeSpeechHTTP(text: "Hello")
+        Issue.record("Expected TTS to be rejected when provider is OpenCode Go")
+    } catch let error as DeepSeekError {
+        if case .speechValidationFailed = error {
+            // Expected
+        } else {
+            Issue.record("Unexpected error: \(error)")
+        }
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+
+    // Verify no network requests were attempted for unsupported native speech endpoints.
+    let count = await transport.recordedRequests.count
+    #expect(count == 0)
+}
+

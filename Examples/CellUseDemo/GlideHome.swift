@@ -65,17 +65,17 @@ struct GlideHome: View {
             return live.note?.text ?? live.message
         }
         if !account.hasAPIKey {
-            return "Add your DeepSeek API key to control apps by voice with DeepSeek V4.1 Flash."
+            return "Add your \(account.apiProvider.displayName) API key to control apps by voice with DeepSeek V4.1 Flash."
         }
         return canStart
-            ? "Starting a session shares screenshots on demand and voice with DeepSeek."
+            ? "Starting a session shares screenshots on demand with DeepSeek V4.1 Flash via \(account.apiProvider.displayName)."
             : "Set up screen sharing and touch control on this iPhone."
     }
 
     private var actionTitle: String {
         if reconnect != nil { return "Cancel" }
         if live.active { return "Stop session" }
-        if !account.hasAPIKey { return "Add DeepSeek API key" }
+        if !account.hasAPIKey { return "Add API key" }
         return canStart ? "Start session" : "Set up phone control"
     }
 
@@ -369,11 +369,11 @@ struct GlideHome: View {
         .sheet(isPresented: $apiKeySheet) {
             DeepSeekAPIKeySetupSheet(account: account)
         }
-        .alert("Share screen and voice with DeepSeek?", isPresented: $share) {
+        .alert("Share screen with \(account.apiProvider.displayName)?", isPresented: $share) {
             Button("Start listening") { shareConsent = true; startSession() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When you tap Start or run the Start Skydive shortcut, screenshots during active tasks and your spoken voice commands are sent directly to DeepSeek (api.deepseek.com). Screenshots and audio are never saved locally by default. Sharing continues until you Pause or Stop.")
+            Text("When you tap Start or run the Start Skydive shortcut, screenshots during active tasks are sent directly to \(account.apiProvider.displayName) (\(account.apiProvider.hostDisplayName)) using DeepSeek V4.1 Flash. Screenshots and audio are never saved locally by default. Sharing continues until you Pause or Stop.")
         }
         .onChange(of: SkydiveLaunch.shared.pending, initial: true) { _, _ in handleShortcut() }
         .onChange(of: phase) { _, phase in
@@ -385,26 +385,48 @@ struct GlideHome: View {
     }
 }
 
-// MARK: - First-Run DeepSeek API Key Setup Sheet
+// MARK: - First-Run API Key Setup Sheet (OpenCode Go & Direct DeepSeek)
 
 private struct DeepSeekAPIKeySetupSheet: View {
-    let account: GlideAccount
+    @Bindable var account: GlideAccount
     @Environment(\.dismiss) private var dismiss
     @State private var draftKey = ""
     @State private var saveError = ""
 
+    private var keyPlaceholder: String {
+        account.apiProvider == .openCodeGo ? "oc_sk_… (OpenCode Go key)" : "sk-… (DeepSeek API key)"
+    }
+
+    private var providerFooter: String {
+        if account.apiProvider == .openCodeGo {
+            return "Stored in this iPhone’s Keychain (WhenUnlockedThisDeviceOnly). Connects directly to https://opencode.ai/inference/go/openai/v1 using deepseek-v4.1-flash (DeepSeek-V4.1-Flash-1214). In OpenCode Console → Settings → Privacy, select Global under Regions to enable DeepSeek V4.1 Flash."
+        }
+        return "Stored in this iPhone’s Keychain (WhenUnlockedThisDeviceOnly). Connects directly to https://api.deepseek.com using deepseek-flash (DeepSeek-V4.1-Flash-1214) with no intermediary server."
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                Section("Provider") {
+                    Picker("Provider", selection: $account.apiProvider) {
+                        ForEach(DeepSeekAPIProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    LabeledContent("Model", value: "\(account.activeModelID) (V4.1-Flash-1214)")
+                    LabeledContent("Endpoint", value: account.apiProvider.hostDisplayName)
+                }
+
                 Section {
-                    SecureField("sk-…", text: $draftKey)
+                    SecureField(keyPlaceholder, text: $draftKey)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .privacySensitive()
                 } header: {
-                    Text("DeepSeek API Key")
+                    Text("\(account.apiProvider.displayName) API Key")
                 } footer: {
-                    Text("Stored securely in this iPhone’s Keychain (WhenUnlockedThisDeviceOnly). Skydive connects directly to https://api.deepseek.com using model deepseek-flash (DeepSeek-V4.1-Flash-1214) with no intermediary server.")
+                    Text(providerFooter)
                 }
 
                 if !saveError.isEmpty {
@@ -435,13 +457,18 @@ private struct DeepSeekAPIKeySetupSheet: View {
                     if let result = account.lastTestResult {
                         Label("Connected to \(result.model) (\(result.latencyMs) ms)", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
+                        if let goUsage = account.openCodeGoUsage, !goUsage.compactSummary.isEmpty {
+                            LabeledContent("OpenCode Go quota", value: goUsage.compactSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     } else if let testError = account.lastTestError {
                         Label(testError, systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                     }
                 }
             }
-            .navigationTitle("DeepSeek Setup")
+            .navigationTitle("API Key Setup")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -488,6 +515,29 @@ private struct SkydiveSettings: View {
         return matching.isEmpty ? Array(AVSpeechSynthesisVoice.speechVoices().prefix(12)) : matching
     }
 
+    private var apiKeyPrompt: String {
+        if account.hasAPIKey {
+            return "Replace \(account.apiProvider.displayName) API key"
+        }
+        return account.apiProvider == .openCodeGo
+            ? "Enter OpenCode Go API key (oc_sk_…)"
+            : "Enter DeepSeek API key (sk-…)"
+    }
+
+    private var apiFooterText: String {
+        if account.apiProvider == .openCodeGo {
+            return "Your OpenCode Go key stays in this iPhone’s Keychain and connects directly to https://opencode.ai/inference/go/openai/v1. Enable Global under OpenCode Console → Settings → Privacy → Regions for DeepSeek V4.1 Flash."
+        }
+        return "Your API key stays in this iPhone’s Keychain and is sent directly to https://api.deepseek.com."
+    }
+
+    private var voiceFooterText: String {
+        if account.apiProvider == .openCodeGo {
+            return "OpenCode Go uses Apple On-Device Speech for voice recognition and spoken replies at no extra API cost. Switch to Direct DeepSeek API above if you want DeepSeek’s /v1/tools/asr and /v1/tools/tts speech endpoints."
+        }
+        return "DeepSeek Speech uses /v1/tools/asr with on-device voice activity detection and /v1/tools/tts streaming audio. Switch to Apple On-Device Speech for local recognition and synthesis."
+    }
+
     private func runPhoneCheck() async {
         defer { checkingPhone = false }
         screenCheck = "Checking screen capture…"
@@ -504,11 +554,17 @@ private struct SkydiveSettings: View {
     var body: some View {
         NavigationStack {
             Form {
-                // 1. DeepSeek API Key & Connection Test
+                // 1. Provider, API Key & Connection Test
                 Section {
-                    LabeledContent("Model", value: "\(DeepSeekConfiguration.defaultModel) (V4.1-Flash-1214)")
+                    Picker("Provider", selection: $account.apiProvider) {
+                        ForEach(DeepSeekAPIProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+                    LabeledContent("Model", value: "\(account.activeModelID) (V4.1-Flash-1214)")
+                    LabeledContent("Endpoint", value: account.apiProvider.hostDisplayName)
                     LabeledContent("Saved key", value: account.maskedAPIKey)
-                    SecureField(account.hasAPIKey ? "Replace DeepSeek API key" : "Enter DeepSeek API key (sk-…)", text: $draftAPIKey)
+                    SecureField(apiKeyPrompt, text: $draftAPIKey)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .privacySensitive()
@@ -529,7 +585,7 @@ private struct SkydiveSettings: View {
                         Task { await account.testConnection() }
                     } label: {
                         HStack {
-                            Label("Test DeepSeek connection", systemImage: "bolt.horizontal.circle")
+                            Label("Test \(account.apiProvider.displayName) connection", systemImage: "bolt.horizontal.circle")
                             Spacer()
                             if account.testingConnection { ProgressView() }
                         }
@@ -548,13 +604,20 @@ private struct SkydiveSettings: View {
                         Text(keyStatus).font(.subheadline).foregroundStyle(.secondary)
                     }
 
+                    if account.apiProvider == .openCodeGo,
+                       let goUsage = account.openCodeGoUsage,
+                       !goUsage.compactSummary.isEmpty {
+                        LabeledContent("Go quota used", value: goUsage.compactSummary)
+                            .font(.subheadline)
+                    }
+
                     if account.hasAPIKey {
                         Button("Remove API key", role: .destructive) { confirmClearKey = true }
                     }
                 } header: {
-                    Text("DeepSeek API")
+                    Text("DeepSeek / OpenCode Go API")
                 } footer: {
-                    Text("Your API key stays in this iPhone’s Keychain and is sent directly to https://api.deepseek.com.")
+                    Text(apiFooterText)
                 }
 
                 // 2. Reasoning Effort & Execution Budgets
@@ -581,16 +644,20 @@ private struct SkydiveSettings: View {
 
                 // 3. Voice Provider & Voice Selection
                 Section {
-                    Picker("Voice provider", selection: $account.voiceProviderMode) {
-                        ForEach(VoiceProviderMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
+                    if account.apiProvider.supportsDeepSeekNativeSpeech {
+                        Picker("Voice provider", selection: $account.voiceProviderMode) {
+                            ForEach(VoiceProviderMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
                         }
+                    } else {
+                        LabeledContent("Voice provider", value: VoiceProviderMode.appleLocalOnly.displayName)
                     }
 
                     Toggle("Spoken replies", isOn: $account.spokenRepliesEnabled)
 
                     if account.spokenRepliesEnabled {
-                        if account.voiceProviderMode.usesDeepSeekTTS {
+                        if account.effectiveVoiceProviderMode.usesDeepSeekTTS {
                             Picker("DeepSeek voice", selection: $account.deepSeekVoice) {
                                 ForEach(DeepSeekVoice.allCases) { voice in
                                     Text(voice.displayName).tag(voice)
@@ -614,7 +681,7 @@ private struct SkydiveSettings: View {
                 } header: {
                     Text("Voice")
                 } footer: {
-                    Text("DeepSeek Speech uses /v1/tools/asr with on-device voice activity detection and /v1/tools/tts streaming audio. Switch to Apple On-Device Speech for local recognition and synthesis.")
+                    Text(voiceFooterText)
                 }
 
                 // 4. Phone Control, Action Button & Direct Launch
@@ -742,13 +809,28 @@ private struct RunDetails: View {
     var body: some View {
         NavigationStack {
             List {
+                if account.apiProvider == .openCodeGo, let goUsage = account.openCodeGoUsage {
+                    Section("OpenCode Go Quota") {
+                        if let rolling = goUsage.usage.rolling {
+                            LabeledContent("5-hour rolling", value: "\(rolling.percent)% (\(rolling.status))")
+                        }
+                        if let weekly = goUsage.usage.weekly {
+                            LabeledContent("Weekly", value: "\(weekly.percent)% (\(weekly.status))")
+                        }
+                        if let monthly = goUsage.usage.monthly {
+                            LabeledContent("Monthly", value: "\(monthly.percent)% (\(monthly.status))")
+                        }
+                    }
+                }
+
                 Section("Cumulative DeepSeek Usage") {
+                    LabeledContent("Provider", value: account.apiProvider.displayName)
                     LabeledContent("Total tokens", value: account.cumulativeUsage.totalTokens.formatted())
                     LabeledContent("Input / Cache hits", value: "\(account.cumulativeUsage.promptTokens.formatted()) / \(account.cumulativeUsage.cacheHitTokens.formatted())")
                     LabeledContent("Output / Reasoning", value: "\(account.cumulativeUsage.completionTokens.formatted()) / \(account.cumulativeUsage.reasoningTokens.formatted())")
                     LabeledContent("ASR audio billed", value: "\(account.cumulativeUsage.asrBilledSeconds) s")
                     LabeledContent("TTS characters billed", value: account.cumulativeUsage.ttsBilledCharacters.formatted())
-                    LabeledContent("Estimated total cost", value: String(format: "$%.4f", account.cumulativeUsage.estimatedCostUSD))
+                    LabeledContent("Estimated list value", value: String(format: "$%.4f", account.cumulativeUsage.estimatedCostUSD))
                 }
 
                 if history.indices.contains(selected) {
@@ -839,6 +921,7 @@ private struct RunDetails: View {
             .navigationTitle("Usage & history")
             .task {
                 history = diagnostics.history()
+                await account.refreshOpenCodeGoUsage()
             }
             .toolbar { Button("Done") { dismiss() } }
         }

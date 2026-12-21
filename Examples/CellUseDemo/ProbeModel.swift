@@ -157,14 +157,18 @@ final class ProbeModel {
     var glideStatus = ""
     func armGlide(goal: String, key: String?) {
         let provider: (@Sendable () -> String?)?
+        let apiProvider: DeepSeekAPIProvider
         if let key {
             provider = { key }
+            apiProvider = DeepSeekAPIProvider.inferred(fromAPIKey: key) ?? .openCodeGo
         } else {
             provider = nil
+            apiProvider = .openCodeGo
         }
         armGlide(
             goal: goal,
             apiKeyProvider: provider,
+            apiProvider: apiProvider,
             maximumActions: 15,
             maxDuration: 90,
             effort: .low
@@ -173,6 +177,7 @@ final class ProbeModel {
     func armGlide(
         goal: String,
         apiKeyProvider: (@Sendable () -> String?)?,
+        apiProvider: DeepSeekAPIProvider = .openCodeGo,
         maximumActions: Int = 15,
         maxDuration: Double = 90,
         effort: DeepSeekReasoningEffort = .low
@@ -183,6 +188,7 @@ final class ProbeModel {
             agent = GlideAgent(
                 apiKeyProvider: apiKeyProvider,
                 goal: goal,
+                provider: apiProvider,
                 maximumActions: maximumActions,
                 effort: effort
             ) { [weak self] message in
@@ -196,7 +202,7 @@ final class ProbeModel {
         armRuntime(
             session: session,
             agent: agent,
-            provider: apiKeyProvider == nil ? "Local" : "DeepSeek",
+            provider: apiKeyProvider == nil ? "Local" : apiProvider.displayName,
             demo: "Glide",
             maxActions: maximumActions,
             maxDuration: maxDuration

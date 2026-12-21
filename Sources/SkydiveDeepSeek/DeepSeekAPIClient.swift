@@ -16,6 +16,7 @@ public actor DeepSeekAPIClient {
     public static let maxTTSBodyBytes = 64 * 1024 // 64 KiB per DeepSeek TTS docs
 
     private var configuration: DeepSeekConfiguration
+    private var activeSessionID: String
     private let apiKeyProvider: @Sendable () -> String?
     private let http: any DeepSeekHTTPTransport
     private let webSocket: any DeepSeekWebSocketTransport
@@ -35,6 +36,7 @@ public actor DeepSeekAPIClient {
         }
     ) {
         self.configuration = configuration
+        self.activeSessionID = configuration.sessionID
         self.apiKeyProvider = apiKeyProvider
         self.http = http
         self.webSocket = webSocket
@@ -44,10 +46,20 @@ public actor DeepSeekAPIClient {
 
     public func updateConfiguration(_ next: DeepSeekConfiguration) {
         self.configuration = next
+        self.activeSessionID = next.sessionID
     }
 
     public func currentConfiguration() -> DeepSeekConfiguration {
         configuration
+    }
+
+    public func currentSessionID() -> String {
+        activeSessionID
+    }
+
+    public func rotateSessionID(_ newID: String = UUID().uuidString) {
+        let trimmed = newID.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeSessionID = trimmed.isEmpty ? UUID().uuidString : trimmed
     }
 
     public func resetUsageLedger() {
@@ -58,6 +70,25 @@ public actor DeepSeekAPIClient {
         usageLedger = ledger
     }
 
+    private func applyStandardHeaders(
+        to request: inout URLRequest,
+        apiKey: String,
+        contentType: String? = "application/json",
+        accept: String = "application/json",
+        includeSession: Bool = true
+    ) {
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        if let contentType {
+            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        // OpenCode Go docs require clients to identify with their own User-Agent rather than a generic SDK name.
+        request.setValue("Skydive-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        if includeSession, configuration.provider.requiresSessionHeader {
+            request.setValue(activeSessionID, forHTTPHeaderField: "x-opencode-session")
+        }
+    }
+
     // MARK: - Chat Completions (Non-Streaming)
 
     public func chatCompletion(_ requestPayload: DeepSeekChatRequest) async throws -> DeepSeekAssistantTurn {
@@ -66,10 +97,7 @@ public actor DeepSeekAPIClient {
         var request = URLRequest(url: configuration.chatCompletionsURL, timeoutInterval: configuration.requestTimeout)
         request.httpMethod = "POST"
         request.httpBody = body
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Skydive-DeepSeek/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        applyStandardHeaders(to: &request, apiKey: key, contentType: "application/json", accept: "application/json")
 
         let started = clock()
         let response = try await executeWithRetry {
@@ -77,7 +105,7 @@ public actor DeepSeekAPIClient {
         }
         let latencyMs = max(0, Int(clock().timeIntervalSince(started) * 1000))
 
-        // DeepSeek may send leading keep-alive blank lines before the JSON body.
+        // DeepSeek / OpenCode Go may send leading keep-alive blank lines before the JSON body.
         let trimmedData = Self.stripLeadingWhitespace(response.data)
         let decoded: DeepSeekChatResponse
         do {
@@ -96,9 +124,9 @@ public actor DeepSeekAPIClient {
             usageLedger.recordChatUsage(
                 promptTokens: usage.promptTokens,
                 completionTokens: usage.completionTokens,
-                cacheHitTokens: usage.promptCacheHitTokens ?? 0,
+                cacheHitTokens: usage.effectiveCacheHitTokens,
                 cacheMissTokens: usage.promptCacheMissTokens ?? 0,
-                reasoningTokens: usage.completionTokensDetails?.reasoningTokens ?? 0,
+                reasoningTokens: usage.effectiveReasoningTokens,
                 latencyMs: latencyMs,
                 at: clock()
             )
@@ -140,10 +168,7 @@ public actor DeepSeekAPIClient {
         var request = URLRequest(url: configuration.chatCompletionsURL, timeoutInterval: configuration.requestTimeout)
         request.httpMethod = "POST"
         request.httpBody = body
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        request.setValue("Skydive-DeepSeek/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        applyStandardHeaders(to: &request, apiKey: key, contentType: "application/json", accept: "text/event-stream")
 
         let started = clock()
         let streamResponse = try await executeStreamWithRetry {
@@ -189,9 +214,9 @@ public actor DeepSeekAPIClient {
             usageLedger.recordChatUsage(
                 promptTokens: usage.promptTokens,
                 completionTokens: usage.completionTokens,
-                cacheHitTokens: usage.promptCacheHitTokens ?? 0,
+                cacheHitTokens: usage.effectiveCacheHitTokens,
                 cacheMissTokens: usage.promptCacheMissTokens ?? 0,
-                reasoningTokens: usage.completionTokensDetails?.reasoningTokens ?? 0,
+                reasoningTokens: usage.effectiveReasoningTokens,
                 latencyMs: latencyMs,
                 at: clock()
             )
@@ -199,7 +224,7 @@ public actor DeepSeekAPIClient {
         return turn
     }
 
-    // MARK: - Connection Test
+    // MARK: - Connection Test & OpenCode Go Quota
 
     public func testConnection() async throws -> DeepSeekConnectionTestResult {
         let request = DeepSeekChatRequest(
@@ -210,23 +235,50 @@ public actor DeepSeekAPIClient {
             ],
             effort: .none,
             stream: false,
-            maxTokens: 16,
+            maxTokens: 32,
             userID: configuration.userID
         )
         let turn = try await chatCompletion(request)
+        let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
         return DeepSeekConnectionTestResult(
             model: turn.model ?? configuration.model,
             latencyMs: turn.latencyMs,
-            responsePreview: turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            responsePreview: trimmed.isEmpty ? "OK" : trimmed
         )
     }
 
-    // MARK: - Speech Recognition (POST /v1/tools/asr)
+    /// Fetches rolling (5h), weekly, and monthly OpenCode Go quota percentages from
+    /// `GET https://opencode.ai/inference/go/v1/usage` without consuming inference quota.
+    public func fetchOpenCodeGoUsage() async throws -> OpenCodeGoUsageSnapshot {
+        guard let url = configuration.openCodeGoUsageURL else {
+            throw DeepSeekError.invalidRequest("OpenCode Go usage endpoint is only available when OpenCode Go is selected.")
+        }
+        let key = try requireAPIKey()
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = "GET"
+        applyStandardHeaders(to: &request, apiKey: key, contentType: nil, accept: "application/json", includeSession: false)
+
+        let response = try await executeWithRetry {
+            try await self.http.send(request)
+        }
+        do {
+            return try JSONDecoder().decode(OpenCodeGoUsageSnapshot.self, from: Self.stripLeadingWhitespace(response.data))
+        } catch {
+            throw DeepSeekError.invalidResponse("Could not decode OpenCode Go usage response")
+        }
+    }
+
+    // MARK: - Speech Recognition (POST /v1/tools/asr — Direct DeepSeek API only)
 
     /// Transcribes a complete 16-bit PCM WAV or Ogg Opus buffer via `POST /v1/tools/asr`.
     /// Note: Per official DeepSeek ASR documentation, streaming recognition is not supported;
     /// callers must segment utterances locally via VAD/EOS first.
     public func transcribeAudio(wavData: Data, filename: String = "speech.wav") async throws -> DeepSeekASRResponse {
+        guard configuration.provider.supportsDeepSeekNativeSpeech else {
+            throw DeepSeekError.speechValidationFailed(
+                "DeepSeek Speech (/v1/tools/asr) requires Direct DeepSeek API. Use Apple On-Device Speech with OpenCode Go."
+            )
+        }
         let key = try requireAPIKey()
         guard !wavData.isEmpty else {
             throw DeepSeekError.speechValidationFailed("Audio buffer is empty.")
@@ -250,9 +302,13 @@ public actor DeepSeekAPIClient {
         var request = URLRequest(url: configuration.asrURL, timeoutInterval: configuration.speechTimeout)
         request.httpMethod = "POST"
         request.httpBody = multipart
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        applyStandardHeaders(
+            to: &request,
+            apiKey: key,
+            contentType: "multipart/form-data; boundary=\(boundary)",
+            accept: "application/json",
+            includeSession: false
+        )
 
         let response = try await executeWithRetry {
             try await self.http.send(request)
@@ -278,6 +334,11 @@ public actor DeepSeekAPIClient {
         format: DeepSeekTTSHTTPFormat = .pcm,
         filterMarkdown: Bool = true
     ) async throws -> Data {
+        guard configuration.provider.supportsDeepSeekNativeSpeech else {
+            throw DeepSeekError.speechValidationFailed(
+                "DeepSeek TTS (/v1/tools/tts) requires Direct DeepSeek API. Use Apple On-Device Speech with OpenCode Go."
+            )
+        }
         let key = try requireAPIKey()
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
@@ -307,8 +368,7 @@ public actor DeepSeekAPIClient {
         var request = URLRequest(url: configuration.ttsHTTPURL, timeoutInterval: configuration.speechTimeout)
         request.httpMethod = "POST"
         request.httpBody = body
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyStandardHeaders(to: &request, apiKey: key, contentType: "application/json", accept: "application/octet-stream", includeSession: false)
 
         let response = try await executeWithRetry {
             try await self.http.send(request)
@@ -331,10 +391,16 @@ public actor DeepSeekAPIClient {
         filterMarkdown: Bool = true,
         onAudioChunk: @escaping @Sendable (Data) async -> Void
     ) async throws {
+        guard configuration.provider.supportsDeepSeekNativeSpeech else {
+            throw DeepSeekError.speechValidationFailed(
+                "DeepSeek TTS (/v1/tools/tts) requires Direct DeepSeek API. Use Apple On-Device Speech with OpenCode Go."
+            )
+        }
         let key = try requireAPIKey()
         let url = try configuration.ttsWebSocketURL(voice: voice, format: format, filterMarkdown: filterMarkdown)
         let connection = try await webSocket.connect(url: url, headers: [
-            "Authorization": "Bearer \(key)"
+            "Authorization": "Bearer \(key)",
+            "User-Agent": "Skydive-iOS/1.0"
         ])
 
         struct TextEvent: Encodable {
@@ -530,7 +596,7 @@ public actor DeepSeekAPIClient {
     }
 
     public static func mapHTTPError(statusCode: Int, headers: [String: String], body: Data) -> DeepSeekError {
-        let extractedMessage = extractErrorMessage(from: body)
+        let extractedMessage = extractErrorMessage(from: body).map(redactSecrets)
         switch statusCode {
         case 400, 422:
             return .badRequest(statusCode: statusCode, message: extractedMessage ?? "Invalid request parameters")
@@ -538,6 +604,13 @@ public actor DeepSeekAPIClient {
             return .unauthorized
         case 402:
             return .insufficientBalance
+        case 403:
+            let base = extractedMessage ?? "Workspace or model access denied"
+            let lower = base.lowercased()
+            if lower.contains("region") || lower.contains("privacy") || lower.contains("global") || lower.contains("not enabled") || lower.contains("restricted") {
+                return .forbidden("\(base). In OpenCode Console → Settings → Privacy, select Global under Regions to enable DeepSeek V4.1 Flash.")
+            }
+            return .forbidden(base)
         case 408:
             return .requestTimeout
         case 413:
@@ -550,6 +623,17 @@ public actor DeepSeekAPIClient {
         default:
             return .serverError(statusCode: statusCode, message: extractedMessage ?? "Unexpected HTTP status \(statusCode)")
         }
+    }
+
+    private static func redactSecrets(_ text: String) -> String {
+        var result = text
+        for pattern in [#"oc_[A-Za-z0-9_\-]{6,}"#, #"sk-[A-Za-z0-9_\-]{6,}"#] {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(result.startIndex..<result.endIndex, in: result)
+                result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "[REDACTED]")
+            }
+        }
+        return result
     }
 
     private static func extractErrorMessage(from data: Data) -> String? {
