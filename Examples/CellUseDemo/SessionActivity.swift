@@ -200,7 +200,7 @@ import Foundation
                 guard self.dispatch.canPublishWaveform(
                     now: now,
                     feedback: self.state.feedbackNote,
-                    sharingActive: self.state.sharingActive
+                    sharingActive: self.state.phase == .sharing
                 ) else {
                     if !self.state.sharingActive || self.state.feedbackNote?.needsAlert == true {
                         envelope = IslandEnvelope()

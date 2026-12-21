@@ -11,7 +11,8 @@
   <key>CFBundleVersion</key><string>76</string>
   <key>UIBackgroundModes</key><array><string>audio</string><string>processing</string></array>
   <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>$(PRODUCT_BUNDLE_IDENTIFIER).probe.*</string></array>
-  <key>NSMicrophoneUsageDescription</key><string>Share your voice with OpenAI during a live session.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Skydive listens to your spoken commands during an active voice session.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Skydive can use Apple Speech on this iPhone to transcribe your voice commands when local speech recognition is selected.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Skydive uses the local network to find and pair with this iPhone so you can control it by voice.</string>
   <key>NSBonjourServices</key><array>
     <string>_remotepairing-pairable-host._tcp</string>

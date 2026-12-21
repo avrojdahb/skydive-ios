@@ -3,7 +3,9 @@ set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-swiftc -swift-version 6 -emit-module -emit-library -module-name CellUse Sources/CellUse/*.swift -o "$tmp/libCellUse.dylib" -emit-module-path "$tmp/CellUse.swiftmodule"
+EXT="so"
+[[ "$(uname -s)" == "Darwin" ]] && EXT="dylib"
+swiftc -swift-version 6 -emit-module -emit-library -module-name CellUse Sources/CellUse/*.swift -o "$tmp/libCellUse.$EXT" -emit-module-path "$tmp/CellUse.swiftmodule"
 cat > "$tmp/main.swift" <<'SWIFT'
 import Foundation
 import CellUse
@@ -162,12 +164,6 @@ let drop = try held.contact(["type":"computer.release"])
 precondition(!held.isVerticalDrag)
 precondition(drop == [.touch(x:0.75,y:0.8,phase:.ended)])
 do { _ = try held.contact(["type":"computer.release"]); fatalError() } catch {}
-let raw = #"{"rate_limit":{"primary_window":{"used_percent":30,"limit_window_seconds":18000,"reset_at":12345}}}"#
-let baseline = try JSONDecoder().decode(AccountUsage.self,from:Data(raw.utf8))
-let usage = try JSONDecoder().decode(AccountUsage.self,from:Data(raw.replacingOccurrences(of:"30",with:"32").utf8))
-precondition(usage.changes(since:baseline).first?.points == 2)
-let reset = try JSONDecoder().decode(AccountUsage.self,from:Data(raw.replacingOccurrences(of:"12345",with:"56789").utf8))
-precondition(usage.changes(since:reset).isEmpty)
 var swipeCursor = GlideCursor(width:720,height:1500)
 _ = try swipeCursor.decode(["type":"computer.move","x":36.0,"y":150.0])
 _ = try swipeCursor.contact(["type":"computer.drag"])
@@ -312,5 +308,5 @@ precondition(dispatch.canPublishWaveform(now:15.0,feedback:nil,sharingActive:tru
 dispatch.finishLoop(generation:wavePlan.generation) // Stale generation is ignored.
 print("Island routing, privacy, repeated answers, async storage, fast-path dispatch and priority scheduling passed")
 SWIFT
-swiftc -swift-version 6 -I "$tmp" -L "$tmp" -lCellUse -Xlinker -rpath -Xlinker "$tmp" Examples/SharedBrand/SessionNote.swift Examples/CellUseDemo/{GlideAccount,AccountUsage,GlideCommands,BrowserLogin,ReplyPipeline}.swift "$tmp/main.swift" -o "$tmp/check"
+swiftc -swift-version 6 -I "$tmp" -L "$tmp" -lCellUse -Xlinker -rpath -Xlinker "$tmp" Examples/SharedBrand/SessionNote.swift Examples/CellUseDemo/{GlideCommands,ReplyPipeline}.swift -DTESTING_GLIDE_ERROR <(echo 'import Foundation; struct GlideError: LocalizedError { let message: String; init(_ m: String) { message = m }; var errorDescription: String? { message } }') "$tmp/main.swift" -o "$tmp/check"
 "$tmp/check" "$tmp/reply-store"

@@ -10,6 +10,7 @@ import Foundation
 import Observation
 import PhoneProbeCore
 import CellUse
+import SkydiveDeepSeek
 import UIKit
 import UserNotifications
 import Vision
@@ -155,10 +156,30 @@ final class ProbeModel {
     }
     var glideStatus = ""
     func armGlide(goal: String, key: String?) {
+        armGlide(
+            goal: goal,
+            apiKeyProvider: key.map { value in { value } },
+            maximumActions: 15,
+            maxDuration: 90,
+            effort: .low
+        )
+    }
+    func armGlide(
+        goal: String,
+        apiKeyProvider: (@Sendable () -> String?)?,
+        maximumActions: Int = 15,
+        maxDuration: Double = 90,
+        effort: DeepSeekReasoningEffort = .low
+    ) {
         guard canArmControlDemo, let session else { return }
         let agent: any PhoneAgent
-        if let key {
-            agent = GlideAgent(key: key, goal: goal) { [weak self] message in
+        if let apiKeyProvider {
+            agent = GlideAgent(
+                apiKeyProvider: apiKeyProvider,
+                goal: goal,
+                maximumActions: maximumActions,
+                effort: effort
+            ) { [weak self] message in
                 await self?.setGlideStatus(message)
             }
         } else if let name = LabelAgent.label(goal) {
@@ -166,7 +187,14 @@ final class ProbeModel {
         } else if let action = GlideCommand.local(goal) {
             agent = ScriptedPhoneAgent(actions: [action, .finish])
         } else { return }
-        armRuntime(session: session, agent: agent, provider: key == nil ? "Local" : "OpenAI", demo: "Glide")
+        armRuntime(
+            session: session,
+            agent: agent,
+            provider: apiKeyProvider == nil ? "Local" : "DeepSeek",
+            demo: "Glide",
+            maxActions: maximumActions,
+            maxDuration: maxDuration
+        )
         message = "Switch to your target app now. Return to Skydive to cancel."
         glideStatus = ""
     }
@@ -179,9 +207,25 @@ final class ProbeModel {
         armRuntime(session: session, agent: ScriptedPhoneAgent(actions: [action, .finish]),
                    provider: "ScriptedPhoneAgent." + demo, demo: demo)
     }
-    private func armRuntime(session: DeviceSession, agent: any PhoneAgent, provider: String, demo: String) {
+    private func armRuntime(
+        session: DeviceSession,
+        agent: any PhoneAgent,
+        provider: String,
+        demo: String,
+        maxActions: Int = 15,
+        maxDuration: Double = 90
+    ) {
         let generation = evidence.generation
-        agentRun = OnDeviceAgentRun(runID: generation, session: session, agent: agent, providerName: provider, extended: extendedRun, demo: demo) { [weak self] in
+        agentRun = OnDeviceAgentRun(
+            runID: generation,
+            session: session,
+            agent: agent,
+            providerName: provider,
+            extended: extendedRun,
+            demo: demo,
+            maxActions: maxActions,
+            maxDuration: maxDuration
+        ) { [weak self] in
             Task { @MainActor in
                 guard let self, self.evidence.generation == generation else { return }
                 if self.extendedRun, self.continuedWork.running, let result = self.agentRun?.report.runner {

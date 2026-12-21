@@ -36,10 +36,6 @@ The Apache-2.0 license for our original code does not replace dependency license
 
 ## Skydive iOS client
 
-The client adds the [WebRTC Swift package](https://github.com/stasel/WebRTC)
-pinned in project.yml. Its upstream third-party notices apply.
+This DeepSeek-powered fork removes the WebRTC Swift package and all OpenAI/ChatGPT backend dependencies, using native Apple frameworks (`AVFoundation`, `AudioToolbox`, `Speech`, `URLSession`, `SwiftUI`, `MetalKit`, `ActivityKit`) and the official DeepSeek API.
 
-The Skydive icon, mark, and visual references are from Skydive bundled with
-the ChatGPT macOS app. The app and README use those assets for this personal
-build. The repository's code license does not grant rights to third-party
-artwork or trademarks.
+The Skydive icon, mark, and visual assets are preserved from the upstream `skydive-ios` repository for personal use. The repository's code license does not grant rights to third-party artwork or trademarks.

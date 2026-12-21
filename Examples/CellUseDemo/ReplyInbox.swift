@@ -84,7 +84,7 @@ struct ReplyHistory: View {
                     }
                 }.onDelete(perform:inbox.remove)
                 if !inbox.items.isEmpty {
-                    Section {} footer: { Text("The latest 30 replies stay on this iPhone until you delete them or sign out.") }
+                    Section {} footer: { Text("The latest 30 replies stay on this iPhone until you delete them or remove your API key.") }
                 }
             }
             .overlay {

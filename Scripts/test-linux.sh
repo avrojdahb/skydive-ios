@@ -7,7 +7,7 @@ if [[ -f "$HOME/.local/share/swiftly/env.sh" ]]; then source "$HOME/.local/share
 mkdir -p .build/validation
 swift test --scratch-path "$HOME/.cache/cell-use-sdk-build" 2>&1 | tee .build/validation/swift-tests.log
 swift test --package-path Runtime --scratch-path "$HOME/.cache/cell-use-native-core-build" 2>&1 | tee .build/validation/runtime-tests.log
-swiftc -frontend -parse Examples/CellUseDemo/*.swift
+swiftc -frontend -parse Examples/CellUseDemo/*.swift Examples/SharedBrand/*.swift Examples/SkydiveActivity/*.swift
 
 # NTFS mounts may not preserve POSIX mode bits. Upstream's integrity check
 # includes those bits, so materialize its dependency on the Linux filesystem.

@@ -5,6 +5,7 @@ public enum PhoneInputEvent: Sendable, Equatable {
     case tap(x: Double, y: Double)
     case touch(x: Double, y: Double, phase: Phase)
     case character(Character)
+    case pressHome
     case releaseAll
     public enum Phase: Sendable { case began, moved, ended }
 }
@@ -54,6 +55,8 @@ public enum PhoneInputEvent: Sendable, Equatable {
                     try await send(.character(character))
                     try await sleep(0.06)
                 }
+            case .pressHome:
+                try await send(.pressHome)
             case .wait, .finish: throw Failure.invalidAction
             }
             try check()

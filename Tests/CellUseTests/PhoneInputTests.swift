@@ -107,3 +107,13 @@ private func inputReadyRunner() -> (PhoneActionRunner, PhoneFrame) {
         }
     }
 }
+
+@Test @MainActor func pressHomeValidatesAndDeliversSingleHomeEvent() async throws {
+    #expect(PhoneAction.pressHome.isInput)
+    #expect(PhoneAction.pressHome.inputValidationError == nil)
+    #expect(PhoneAction.pressHome.kind == "pressHome")
+    var events: [PhoneInputEvent] = []
+    try await PhoneInputDelivery.deliver(.pressHome, contextIsValid: { true }, send: { events.append($0) }, sleep: { _ in })
+    #expect(events == [.pressHome])
+}
+

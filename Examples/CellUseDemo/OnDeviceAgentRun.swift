@@ -10,7 +10,7 @@ final class OnDeviceAgentRun {
     struct Report: Encodable {
         let provider: String
         let apiVersion = 1
-        let capabilities = ["tap", "swipe", "typeText", "wait", "finish"]
+        let capabilities = ["tap", "swipe", "typeText", "pressHome", "wait", "finish"]
         var userConfirmedControlResult = false
         let executionMode: String
         let minimumBackgroundSeconds: Double
@@ -29,13 +29,20 @@ final class OnDeviceAgentRun {
     var active: Bool { runtime.active }
 
     init(runID: UUID, session: DeviceSession, agent: any PhoneAgent, providerName: String,
-         extended: Bool = false, demo: String = "calculator", onEnded: @escaping () -> Void) {
+         extended: Bool = false, demo: String = "calculator",
+         maxActions: Int = 15, maxDuration: Double = 90,
+         onEnded: @escaping () -> Void) {
         var configuration = PhoneActionRunner.Configuration()
         if demo == "Glide" {
+            let clampedActions = max(3, min(100, maxActions))
+            let clampedDuration = max(22, min(180, maxDuration))
             configuration.initialDelay = 4
-            configuration.decisionTimeout = 10
-            configuration.maximumDecisionFrameAge = 10
-            configuration.maximumDecisions = 4
+            configuration.decisionTimeout = 20
+            configuration.maximumDecisionFrameAge = 22
+            configuration.maximumTaps = clampedActions
+            configuration.maximumInputs = clampedActions
+            configuration.maximumDecisions = min(200, clampedActions + 10)
+            configuration.runTimeout = clampedDuration
         }
         if extended { configuration.initialDelay = 60; configuration.runTimeout = 95 }
         self.demo = demo

@@ -1,156 +1,346 @@
 #import "SkydiveAudio.h"
 #import "Waveform.h"
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <stdatomic.h>
+#import <stdlib.h>
+#import <string.h>
 
-// RemoteIO converts the active hardware format to the mono PCM format agreed
-// with WebRTC. All buffers and blocks are prepared before the first callback.
-enum { Rate = 48000, Capacity = 8192 };
+// RemoteIO runs at 48 kHz mono 16-bit signed PCM for both microphone capture and TTS playback.
+// Real-time audio callbacks never allocate or lock: capture and playout use power-of-two SPSC ring buffers.
+enum {
+    SkydiveRate = 48000,
+    SkydiveMaxSliceFrames = 8192,
+    SkydiveCaptureRingCapacity = 131072,   // ~2.7 seconds @ 48 kHz (power of two)
+    SkydiveCaptureRingMask = SkydiveCaptureRingCapacity - 1,
+    SkydivePlaybackRingCapacity = 524288,  // ~10.9 seconds @ 48 kHz (power of two)
+    SkydivePlaybackRingMask = SkydivePlaybackRingCapacity - 1
+};
+
 @implementation SkydiveAudio {
     AudioUnit _unit;
-    id<RTCAudioDeviceDelegate> _delegate;
-    RTCAudioDeviceDeliverRecordedDataBlock _deliver;
-    RTCAudioDeviceGetPlayoutDataBlock _play;
-    BOOL _inputReady, _outputReady;
-    atomic_bool _recording, _playing, _sharing, _signal;
-    atomic_ulong _received, _sent;
+    dispatch_queue_t _deliveryQueue;
+    SkydivePCMInputHandler _inputHandler;
+
+    atomic_bool _running;
+    atomic_bool _signal;
+    atomic_bool _drainScheduled;
+    atomic_ulong _received;
+    atomic_ulong _sent;
     atomic_int _status;
+
     Waveform _wave;
     _Atomic(uint64_t) _snapshot;
-    int16_t _pcm[Capacity];
+
+    int16_t _renderScratch[SkydiveMaxSliceFrames];
+
+    // Lock-free SPSC capture ring buffer (written by RemoteIO input thread, read by _deliveryQueue).
+    int16_t *_captureRing;
+    _Atomic(uint64_t) _captureWrite;
+    _Atomic(uint64_t) _captureRead;
+
+    // Lock-free SPSC playback ring buffer (written by TTS producer, read by RemoteIO output thread).
+    int16_t *_playbackRing;
+    _Atomic(uint64_t) _playbackWrite;
+    _Atomic(uint64_t) _playbackRead;
+    _Atomic(uint64_t) _playbackClearTo;
+    int16_t _lastUpsampleSample;
+    BOOL _hasUpsampleSample;
 }
 
-static OSStatus capture(void *context, AudioUnitRenderActionFlags *flags,
-                        const AudioTimeStamp *time, UInt32 bus, UInt32 count, AudioBufferList *unused) {
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    _deliveryQueue = dispatch_queue_create("skydive.audio.delivery", DISPATCH_QUEUE_SERIAL);
+    _captureRing = (int16_t *)calloc(SkydiveCaptureRingCapacity, sizeof(int16_t));
+    _playbackRing = (int16_t *)calloc(SkydivePlaybackRingCapacity, sizeof(int16_t));
+    if (!_captureRing || !_playbackRing) {
+        free(_captureRing);
+        free(_playbackRing);
+        return nil;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self stopCapture];
+    free(_captureRing);
+    free(_playbackRing);
+}
+
+- (void)setOnPCMInput:(SkydivePCMInputHandler)onPCMInput {
+    @synchronized (self) {
+        _inputHandler = [onPCMInput copy];
+    }
+}
+
+- (SkydivePCMInputHandler)onPCMInput {
+    @synchronized (self) {
+        return _inputHandler;
+    }
+}
+
+static void drainCaptureRing(SkydiveAudio *self) {
+    atomic_store_explicit(&self->_drainScheduled, false, memory_order_release);
+    if (!atomic_load_explicit(&self->_running, memory_order_acquire)) return;
+
+    uint64_t readIdx = atomic_load_explicit(&self->_captureRead, memory_order_relaxed);
+    uint64_t writeIdx = atomic_load_explicit(&self->_captureWrite, memory_order_acquire);
+    if (writeIdx <= readIdx) return;
+
+    uint64_t available = writeIdx - readIdx;
+    if (available > SkydiveCaptureRingCapacity) {
+        readIdx = writeIdx - SkydiveCaptureRingCapacity;
+        available = SkydiveCaptureRingCapacity;
+    }
+
+    NSMutableData *pcmData = [NSMutableData dataWithLength:(NSUInteger)(available * sizeof(int16_t))];
+    int16_t *dst = (int16_t *)pcmData.mutableBytes;
+    uint64_t startPos = readIdx & SkydiveCaptureRingMask;
+    uint64_t firstChunk = SkydiveCaptureRingCapacity - startPos;
+    if (firstChunk > available) firstChunk = available;
+    memcpy(dst, self->_captureRing + startPos, (size_t)(firstChunk * sizeof(int16_t)));
+    if (available > firstChunk) {
+        memcpy(dst + firstChunk, self->_captureRing, (size_t)((available - firstChunk) * sizeof(int16_t)));
+    }
+    atomic_store_explicit(&self->_captureRead, readIdx + available, memory_order_release);
+
+    SkydivePCMInputHandler handler = self.onPCMInput;
+    if (handler) {
+        handler(pcmData, (double)SkydiveRate);
+        atomic_fetch_add_explicit(&self->_sent, (NSUInteger)available, memory_order_relaxed);
+    }
+}
+
+static OSStatus captureCallback(void *context, AudioUnitRenderActionFlags *flags,
+                                const AudioTimeStamp *time, UInt32 bus, UInt32 count,
+                                AudioBufferList *unused) {
     __unsafe_unretained SkydiveAudio *d = (__bridge SkydiveAudio *)context;
-    if (!atomic_load(&d->_sharing) || count == 0) return noErr;
-    if (count > Capacity) { atomic_store(&d->_status,kAudioUnitErr_TooManyFramesToProcess); return noErr; }
-    AudioBufferList input = { .mNumberBuffers = 1, .mBuffers = {{1,count*2,d->_pcm}} };
-    OSStatus rc = AudioUnitRender(d->_unit,flags,time,1,count,&input);
-    if (rc != noErr) { atomic_store(&d->_status,rc); return noErr; }
-    atomic_fetch_add(&d->_received,count);
-    atomic_store_explicit(&d->_snapshot,waveformAppend(&d->_wave,d->_pcm,count),memory_order_relaxed);
-    if (!atomic_load(&d->_signal)) {
+    if (!atomic_load_explicit(&d->_running, memory_order_acquire) || count == 0) return noErr;
+    if (count > SkydiveMaxSliceFrames) {
+        atomic_store(&d->_status, kAudioUnitErr_TooManyFramesToProcess);
+        return noErr;
+    }
+
+    AudioBufferList input = { .mNumberBuffers = 1, .mBuffers = {{ 1, count * 2, d->_renderScratch }} };
+    OSStatus rc = AudioUnitRender(d->_unit, flags, time, 1, count, &input);
+    if (rc != noErr) {
+        atomic_store(&d->_status, rc);
+        return noErr;
+    }
+
+    atomic_fetch_add_explicit(&d->_received, count, memory_order_relaxed);
+    atomic_store_explicit(&d->_snapshot, waveformAppend(&d->_wave, d->_renderScratch, count), memory_order_relaxed);
+
+    if (!atomic_load_explicit(&d->_signal, memory_order_relaxed)) {
         for (UInt32 i = 0; i < count; i++) {
-            if (d->_pcm[i] > 3 || d->_pcm[i] < -3) { atomic_store(&d->_signal,true); break; }
+            if (d->_renderScratch[i] > 3 || d->_renderScratch[i] < -3) {
+                atomic_store_explicit(&d->_signal, true, memory_order_relaxed);
+                break;
+            }
         }
     }
-    if (atomic_load(&d->_sharing) && atomic_load(&d->_recording)) {
-        rc = d->_deliver(flags,time,1,count,&input,NULL,nil);
-        if (rc == noErr) atomic_fetch_add(&d->_sent,count);
-        else atomic_store(&d->_status,rc);
+
+    // Write samples into lock-free SPSC capture ring buffer.
+    uint64_t writeIdx = atomic_load_explicit(&d->_captureWrite, memory_order_relaxed);
+    uint64_t readIdx = atomic_load_explicit(&d->_captureRead, memory_order_acquire);
+    uint64_t freeSpace = SkydiveCaptureRingCapacity - (writeIdx - readIdx);
+    UInt32 toCopy = (count <= freeSpace) ? count : (UInt32)freeSpace;
+    if (toCopy > 0) {
+        uint64_t pos = writeIdx & SkydiveCaptureRingMask;
+        uint64_t first = SkydiveCaptureRingCapacity - pos;
+        if (first > toCopy) first = toCopy;
+        memcpy(d->_captureRing + pos, d->_renderScratch, (size_t)(first * sizeof(int16_t)));
+        if (toCopy > first) {
+            memcpy(d->_captureRing, d->_renderScratch + first, (size_t)((toCopy - first) * sizeof(int16_t)));
+        }
+        atomic_store_explicit(&d->_captureWrite, writeIdx + toCopy, memory_order_release);
+
+        bool expected = false;
+        if (atomic_compare_exchange_strong_explicit(&d->_drainScheduled, &expected, true,
+                                                    memory_order_acq_rel, memory_order_relaxed)) {
+            __weak SkydiveAudio *weakSelf = d;
+            dispatch_async(d->_deliveryQueue, ^{
+                SkydiveAudio *strongSelf = weakSelf;
+                if (strongSelf) drainCaptureRing(strongSelf);
+            });
+        }
     }
     return noErr;
 }
 
-static OSStatus playback(void *context, AudioUnitRenderActionFlags *flags,
-                         const AudioTimeStamp *time, UInt32 bus, UInt32 count, AudioBufferList *output) {
+static OSStatus playbackCallback(void *context, AudioUnitRenderActionFlags *flags,
+                                 const AudioTimeStamp *time, UInt32 bus, UInt32 count,
+                                 AudioBufferList *output) {
     __unsafe_unretained SkydiveAudio *d = (__bridge SkydiveAudio *)context;
-    if (atomic_load(&d->_sharing) && atomic_load(&d->_playing))
-        return d->_play(flags,time,bus,count,output);
-    for (UInt32 i=0;i<output->mNumberBuffers;i++)
-        memset(output->mBuffers[i].mData,0,output->mBuffers[i].mDataByteSize);
-    *flags |= kAudioUnitRenderAction_OutputIsSilence;
+    if (!atomic_load_explicit(&d->_running, memory_order_acquire) || output->mNumberBuffers == 0) {
+        for (UInt32 i = 0; i < output->mNumberBuffers; i++) {
+            memset(output->mBuffers[i].mData, 0, output->mBuffers[i].mDataByteSize);
+        }
+        *flags |= kAudioUnitRenderAction_OutputIsSilence;
+        return noErr;
+    }
+
+    uint64_t readIdx = atomic_load_explicit(&d->_playbackRead, memory_order_relaxed);
+    uint64_t clearTo = atomic_load_explicit(&d->_playbackClearTo, memory_order_acquire);
+    if (clearTo > readIdx) {
+        readIdx = clearTo;
+        atomic_store_explicit(&d->_playbackRead, readIdx, memory_order_release);
+    }
+    uint64_t writeIdx = atomic_load_explicit(&d->_playbackWrite, memory_order_acquire);
+    uint64_t available = (writeIdx > readIdx) ? (writeIdx - readIdx) : 0;
+
+    int16_t *dst = (int16_t *)output->mBuffers[0].mData;
+    if (available == 0) {
+        memset(dst, 0, output->mBuffers[0].mDataByteSize);
+        *flags |= kAudioUnitRenderAction_OutputIsSilence;
+        return noErr;
+    }
+
+    UInt32 toRead = (available >= count) ? count : (UInt32)available;
+    uint64_t pos = readIdx & SkydivePlaybackRingMask;
+    uint64_t first = SkydivePlaybackRingCapacity - pos;
+    if (first > toRead) first = toRead;
+    memcpy(dst, d->_playbackRing + pos, (size_t)(first * sizeof(int16_t)));
+    if (toRead > first) {
+        memcpy(dst + first, d->_playbackRing, (size_t)((toRead - first) * sizeof(int16_t)));
+    }
+    if (toRead < count) {
+        memset(dst + toRead, 0, (size_t)((count - toRead) * sizeof(int16_t)));
+    }
+    atomic_store_explicit(&d->_playbackRead, readIdx + toRead, memory_order_release);
     return noErr;
 }
 
 - (BOOL)startCapture {
-    [self stopCapture];
-    // Frame counts span every resume and retry in this one call.
-    atomic_store(&_signal,false);
-    atomic_store(&_status,0);
-    id<RTCAudioDeviceDelegate> delegate;
-    @synchronized (self) { delegate = _delegate; }
-    if (!delegate) { atomic_store(&_status,kAudioUnitErr_Uninitialized); return NO; }
-    // Never wait on the WebRTC worker while holding the lifecycle lock.
-    [delegate dispatchSync:^{
-        [delegate notifyAudioInputInterrupted];
-        [delegate notifyAudioOutputInterrupted];
-        [delegate notifyAudioInputParametersChange];
-        [delegate notifyAudioOutputParametersChange];
-    }];
     @synchronized (self) {
-        if (_delegate != delegate) { atomic_store(&_status,kAudioUnitErr_Uninitialized); return NO; }
-        return [self openUnit:delegate];
+        [self closeUnit];
+        atomic_store(&_signal, false);
+        atomic_store(&_status, 0);
+        atomic_store(&_captureWrite, 0);
+        atomic_store(&_captureRead, 0);
+        atomic_store(&_drainScheduled, false);
+
+        AudioComponentDescription desc = {
+            kAudioUnitType_Output,
+            kAudioUnitSubType_RemoteIO,
+            kAudioUnitManufacturer_Apple,
+            0,
+            0
+        };
+        AudioComponent component = AudioComponentFindNext(NULL, &desc);
+        if (!component) return NO;
+
+        AudioStreamBasicDescription format = {
+            SkydiveRate,
+            kAudioFormatLinearPCM,
+            kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | kAudioFormatFlagsNativeEndian,
+            2, 1, 2, 1, 16, 0
+        };
+
+        BOOL inputOnly = [AVAudioSession.sharedInstance.category isEqualToString:AVAudioSessionCategoryRecord];
+        UInt32 enabled = 1, disabled = 0, maximum = SkydiveMaxSliceFrames;
+        AURenderCallbackStruct inCallback = { captureCallback, (__bridge void *)self };
+        AURenderCallbackStruct outCallback = { playbackCallback, (__bridge void *)self };
+
+        OSStatus result = AudioComponentInstanceNew(component, &_unit);
+        if (!result) result = AudioUnitSetProperty(_unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enabled, sizeof(enabled));
+        if (!result) result = AudioUnitSetProperty(_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &format, sizeof(format));
+        if (!result && inputOnly) result = AudioUnitSetProperty(_unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &disabled, sizeof(disabled));
+        if (!result && !inputOnly) result = AudioUnitSetProperty(_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, sizeof(format));
+        if (!result) result = AudioUnitSetProperty(_unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 1, &inCallback, sizeof(inCallback));
+        if (!result && !inputOnly) result = AudioUnitSetProperty(_unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &outCallback, sizeof(outCallback));
+        if (!result) result = AudioUnitSetProperty(_unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maximum, sizeof(maximum));
+        if (!result) result = AudioUnitInitialize(_unit);
+        if (!result) {
+            atomic_store_explicit(&_running, true, memory_order_release);
+            result = AudioOutputUnitStart(_unit);
+        }
+        if (result != noErr) {
+            atomic_store(&_status, result);
+            [self closeUnit];
+            return NO;
+        }
+        return YES;
     }
 }
-- (BOOL)openUnit:(id<RTCAudioDeviceDelegate>)delegate {
-    _deliver = delegate.deliverRecordedData;
-    _play = delegate.getPlayoutData;
-    if (!_deliver || !_play) return NO;
-    AudioComponentDescription desc = {kAudioUnitType_Output,kAudioUnitSubType_RemoteIO,kAudioUnitManufacturer_Apple,0,0};
-    AudioComponent component = AudioComponentFindNext(NULL,&desc);
-    if (!component) return NO;
-    AudioStreamBasicDescription format = { Rate,kAudioFormatLinearPCM,
-        kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | kAudioFormatFlagsNativeEndian,
-        2,1,2,1,16,0 };
-    BOOL inputOnly = [AVAudioSession.sharedInstance.category isEqualToString:AVAudioSessionCategoryRecord];
-    UInt32 enabled = 1, disabled = 0, maximum = Capacity;
-    AURenderCallbackStruct in = {capture,(__bridge void *)self}, out = {playback,(__bridge void *)self};
-    OSStatus result = AudioComponentInstanceNew(component,&_unit);
-    if (!result) result = AudioUnitSetProperty(_unit,kAudioOutputUnitProperty_EnableIO,kAudioUnitScope_Input,1,&enabled,sizeof(enabled));
-    if (!result) result = AudioUnitSetProperty(_unit,kAudioUnitProperty_StreamFormat,kAudioUnitScope_Output,1,&format,sizeof(format));
-    if (!result && inputOnly) result = AudioUnitSetProperty(_unit,kAudioOutputUnitProperty_EnableIO,kAudioUnitScope_Output,0,&disabled,sizeof(disabled));
-    if (!result && !inputOnly) result = AudioUnitSetProperty(_unit,kAudioUnitProperty_StreamFormat,kAudioUnitScope_Input,0,&format,sizeof(format));
-    if (!result) result = AudioUnitSetProperty(_unit,kAudioOutputUnitProperty_SetInputCallback,kAudioUnitScope_Global,1,&in,sizeof(in));
-    if (!result && !inputOnly) result = AudioUnitSetProperty(_unit,kAudioUnitProperty_SetRenderCallback,kAudioUnitScope_Input,0,&out,sizeof(out));
-    if (!result) result = AudioUnitSetProperty(_unit,kAudioUnitProperty_MaximumFramesPerSlice,kAudioUnitScope_Global,0,&maximum,sizeof(maximum));
-    if (!result) result = AudioUnitInitialize(_unit);
-    if (!result) {
-        atomic_store(&_sharing,true);
-        result = AudioOutputUnitStart(_unit);
-    }
-    if (result) { atomic_store(&_status,result); [self stopCapture]; }
-    return result == noErr;
-}
+
 - (void)stopCapture {
-    @synchronized (self) { [self closeUnit]; }
+    @synchronized (self) {
+        [self closeUnit];
+    }
 }
+
 - (void)closeUnit {
-    atomic_store(&_sharing,false);
+    atomic_store_explicit(&_running, false, memory_order_release);
     if (_unit) {
         AudioOutputUnitStop(_unit);
         AudioUnitUninitialize(_unit);
         AudioComponentInstanceDispose(_unit);
         _unit = NULL;
     }
-    _deliver = nil;
-    _play = nil;
+    // Audio unit is stopped, so resetting all playback indices is race-free.
+    atomic_store_explicit(&_playbackWrite, 0, memory_order_release);
+    atomic_store_explicit(&_playbackRead, 0, memory_order_release);
+    atomic_store_explicit(&_playbackClearTo, 0, memory_order_release);
+    _hasUpsampleSample = NO;
+    _lastUpsampleSample = 0;
     _wave = (Waveform){0};
-    atomic_store(&_snapshot,0);
-    memset(_pcm,0,sizeof(_pcm));
+    atomic_store(&_snapshot, 0);
+    memset(_renderScratch, 0, sizeof(_renderScratch));
 }
-- (void)dealloc { [self stopCapture]; }
-- (uint64_t)waveformSnapshot { return atomic_load_explicit(&_snapshot,memory_order_relaxed); }
-- (NSUInteger)inputFrames { return atomic_load(&_received); }
-- (NSUInteger)deliveredFrames { return atomic_load(&_sent); }
-- (BOOL)hasSignal { return atomic_load(&_signal); }
-- (int32_t)lastStatus { return atomic_load(&_status); }
-- (double)deviceInputSampleRate { return Rate; }
-- (double)deviceOutputSampleRate { return Rate; }
-- (NSTimeInterval)inputIOBufferDuration { return AVAudioSession.sharedInstance.IOBufferDuration ?: 0.01; }
-- (NSTimeInterval)outputIOBufferDuration { return self.inputIOBufferDuration; }
-- (NSInteger)inputNumberOfChannels { return 1; }
-- (NSInteger)outputNumberOfChannels { return 1; }
-- (NSTimeInterval)inputLatency { return AVAudioSession.sharedInstance.inputLatency; }
-- (NSTimeInterval)outputLatency { return AVAudioSession.sharedInstance.outputLatency; }
-- (BOOL)isInitialized { @synchronized (self) { return _delegate != nil; } }
-- (BOOL)initializeWithDelegate:(id<RTCAudioDeviceDelegate>)delegate { @synchronized (self) { _delegate = delegate; return YES; } }
-- (BOOL)terminateDevice {
-    atomic_store(&_recording,false);
-    atomic_store(&_playing,false);
-    _inputReady = _outputReady = NO;
-    @synchronized (self) { [self closeUnit]; _delegate = nil; }
-    return YES;
+
+- (void)enqueuePlaybackPCM24k:(NSData *)pcm24kData {
+    NSUInteger inputCount = pcm24kData.length / sizeof(int16_t);
+    if (inputCount == 0) return;
+    const int16_t *src = (const int16_t *)pcm24kData.bytes;
+
+    // 2x linear upsample 24 kHz -> 48 kHz directly into the SPSC playback ring buffer.
+    @synchronized (self) {
+        uint64_t writeIdx = atomic_load_explicit(&_playbackWrite, memory_order_relaxed);
+        uint64_t readIdx = atomic_load_explicit(&_playbackRead, memory_order_acquire);
+        uint64_t clearTo = atomic_load_explicit(&_playbackClearTo, memory_order_relaxed);
+        uint64_t effectiveRead = (clearTo > readIdx) ? clearTo : readIdx;
+        uint64_t freeSpace = SkydivePlaybackRingCapacity - (writeIdx - effectiveRead);
+
+        for (NSUInteger i = 0; i < inputCount && freeSpace >= 2; i++) {
+            int16_t current = src[i];
+            int16_t prev = _hasUpsampleSample ? _lastUpsampleSample : current;
+            int16_t mid = (int16_t)(((int32_t)prev + (int32_t)current) / 2);
+            _lastUpsampleSample = current;
+            _hasUpsampleSample = YES;
+
+            _playbackRing[writeIdx & SkydivePlaybackRingMask] = mid;
+            writeIdx++;
+            _playbackRing[writeIdx & SkydivePlaybackRingMask] = current;
+            writeIdx++;
+            freeSpace -= 2;
+        }
+        atomic_store_explicit(&_playbackWrite, writeIdx, memory_order_release);
+    }
 }
-- (BOOL)isPlayoutInitialized { return _outputReady; }
-- (BOOL)initializePlayout { return _outputReady = YES; }
-- (BOOL)isPlaying { return atomic_load(&_playing); }
-- (BOOL)startPlayout { atomic_store(&_playing,true); return YES; }
-- (BOOL)stopPlayout { atomic_store(&_playing,false); return YES; }
-- (BOOL)isRecordingInitialized { return _inputReady; }
-- (BOOL)initializeRecording { return _inputReady = YES; }
-- (BOOL)isRecording { return atomic_load(&_recording); }
-- (BOOL)startRecording { atomic_store(&_recording,true); return YES; }
-- (BOOL)stopRecording { atomic_store(&_recording,false); return YES; }
+
+- (void)clearPlayback {
+    @synchronized (self) {
+        uint64_t w = atomic_load_explicit(&_playbackWrite, memory_order_relaxed);
+        atomic_store_explicit(&_playbackClearTo, w, memory_order_release);
+        _hasUpsampleSample = NO;
+        _lastUpsampleSample = 0;
+    }
+}
+
+- (double)sampleRate { return (double)SkydiveRate; }
+- (uint64_t)waveformSnapshot { return atomic_load_explicit(&_snapshot, memory_order_relaxed); }
+- (NSUInteger)inputFrames { return atomic_load_explicit(&_received, memory_order_relaxed); }
+- (NSUInteger)deliveredFrames { return atomic_load_explicit(&_sent, memory_order_relaxed); }
+- (BOOL)hasSignal { return atomic_load_explicit(&_signal, memory_order_relaxed); }
+- (int32_t)lastStatus { return atomic_load_explicit(&_status, memory_order_relaxed); }
+- (BOOL)isPlayingAudio {
+    uint64_t w = atomic_load_explicit(&_playbackWrite, memory_order_acquire);
+    uint64_t r = atomic_load_explicit(&_playbackRead, memory_order_acquire);
+    uint64_t c = atomic_load_explicit(&_playbackClearTo, memory_order_acquire);
+    uint64_t effectiveRead = (c > r) ? c : r;
+    return w > effectiveRead;
+}
+
 @end

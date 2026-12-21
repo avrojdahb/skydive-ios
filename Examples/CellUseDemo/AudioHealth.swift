@@ -1,7 +1,7 @@
 import Foundation
 
-// Reduce WebRTC's transient counters before crossing back to the main actor.
-// Never store audio, device names, track IDs, addresses or the raw stats report.
+// Reduce transient audio capture counters before crossing back to the main actor.
+// Never store audio, device names, track IDs, addresses or raw stats reports.
 struct MediaCounters: Sendable {
     var audioPackets = 0
     var videoPackets = 0
